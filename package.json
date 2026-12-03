@@ -1,6 +1,6 @@
 {
   "name": "z0-harness",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "A kit that installs a process, hooks, skills and a token ledger for AI coding assistants.",
   "type": "module",
@@ -10,6 +10,7 @@
   "files": [
     "bin",
     "content",
+    "!content/lean",
     "assistants.json",
     "CHANGELOG.md",
     "docs",

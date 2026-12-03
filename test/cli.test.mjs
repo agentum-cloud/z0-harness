@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { tmp } from "./_tmp.mjs";
-import { PY312, fakeUv, brokenUv, realUv } from "./_uv.mjs";
+import { PY312, KITVENV, ensureKit, fakeUv, brokenUv, realUv } from "./_uv.mjs";
 import { install, update, uninstall, status, deepVerify, main, clean, _put, _rand, _gate, _limits, mergeSettings, plan, loadAssistants, checkClaude, checkNode } from "../bin/z0-harness.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -464,6 +464,19 @@ test("pre-push: laid only if absent; an existing one or core.hooksPath is not to
   assert.equal(rd(path.join(t, ".git/hooks/pre-push")), "edited\n");
 });
 
+test("-t cursor alone says that no skill is laid; with claude-code, or for codex, the old message", () => {
+  const r = run(install, proj(), { tools: ["cursor"] });
+  assert.equal(r.ok, true, r.text);
+  assert.match(r.text, /cursor: no skill laid \(add -t claude-code to lay \.claude\/skills, which Cursor also reads\); process not enforced/);
+  assert.doesNotMatch(r.text, /relies on the agent obeying the skill/);
+  const r2 = run(install, proj(), { tools: ["cursor", "codex"] });
+  assert.match(r2.text, /cursor: no skill laid/);
+  assert.match(r2.text, /process not enforced on codex: it relies on the agent obeying the skill/);
+  const r3 = run(install, proj(), { tools: ["cursor", "claude-code"] });
+  assert.match(r3.text, /process not enforced on cursor: it relies on the agent obeying the skill/);
+  assert.doesNotMatch(r3.text, /no skill laid/);
+});
+
 test("-t codex: skills in .agents/skills, no settings change, the advice label; cursor gets no skills copy", () => {
   const t = proj();
   const r = run(install, t, { tools: ["codex"] });
@@ -637,10 +650,15 @@ test("install refuses an old claude or a failing uv before writing; a missing cl
   for (const why of ["offline", "the download does not match the pinned sha256"]) { // no uv, no network, a wrong hash: nothing is written, the reason and the manual route are said
     for (const fn of [install, update]) {
       const t = proj();
-      if (fn === update) run(install, t);
+      if (fn === update) {
+        run(install, t);
+        assert.equal(run(update, t, { uv: brokenUv(why) }).ok, true); // a working shared venv needs no uv (story 25)
+      }
+      fs.rmSync(KITVENV, { recursive: true, force: true }); // no shared venv: install and update need uv to make it
       const before = tree(t);
       assert.throws(() => run(fn, t, { uv: brokenUv(why) }), (e) => e.message.includes(why) && /install uv yourself: https:\/\/docs\.astral\.sh\/uv\//.test(e.message));
       assert.deepEqual(tree(t), before, `${fn.name} with a failing uv left something`);
+      ensureKit();
     }
   }
   const r = run(install, proj(), { run: () => ({ error: new Error("x") }) });
@@ -1888,4 +1906,12 @@ test("a settings.json that was exactly {} before install is still there, byte fo
   run(install, t2);
   run(uninstall, t2);
   assert.ok(!fs.existsSync(path.join(t2, ".claude/settings.json")));
+});
+
+test("the npm package does not carry content/lean (v0.1 installs none of it) but still carries every folder the installer reads", () => {
+  const r = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: path.join(HERE, ".."), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const names = JSON.parse(r.stdout)[0].files.map((f) => f.path);
+  assert.deepEqual(names.filter((n) => n.startsWith("content/lean")), []);
+  for (const must of ["bin/z0-harness.mjs", "bin/uv.mjs", "content/hooks/_hook.py", "content/git/pre-push", "content/skills", "content/templates", "assistants.json"]) assert.ok(names.some((n) => n === must || n.startsWith(must + "/")), must);
 });

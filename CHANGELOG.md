@@ -2,9 +2,20 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions: [SemVer](https://semver.org/).
 
-## 0.1.0 - unreleased
+## 0.1.1 - 2026-12-03
 
-The first release. The date is set when it is published.
+### Fixed
+
+- `status`, `doctor` and `update` no longer call a working shared Python "not fine" when `uv` is gone or offline (it is judged from `pyvenv.cfg` and an executable python file, never run); a missing or broken one still needs `uv` and says so.
+- A relative or empty `PATH` entry is ignored for every program the installer starts (`claude`, `uv`, `git`, `sh`, `tar`): a cloned project can no longer get its own `claude`, `uv` or `git` file run.
+- `-t cursor` alone says that no skill is laid and how to get one (`-t claude-code`), instead of a message that did not fit.
+- The package is smaller: `content/lean` (100 files, not installed in v0.1) is no longer in the npm package (148 files before, 48 after).
+- `install` and `update` no longer refuse the venv that `uv` 0.13 makes (its `pyvenv.cfg` says `version_info = 3.12`, no patch number): both `3.12` and `3.12.13` are read.
+- Wording: the 0.1.0 date, the manifest listed once in the README, `doctor` says "an object" (not "a object").
+
+## 0.1.0 - 2026-12-03
+
+The first release.
 
 ### Added
 

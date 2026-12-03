@@ -74,8 +74,8 @@ The whole loop, its formats and its limits are in `_z0-docs/process.md` after in
 
 Claude Code is the only assistant with hooks in v0.1, and the only one that gets the engine: no `pre-push`, no `gate`, no `merge-check`, no push check. What a real install lays:
 
-- `-t codex,gemini,copilot,cursor`: 10 files the installer counts, plus the manifest (11 on disk): the three skills in `.agents/skills/`, the process, templates and ledger in `_z0-docs/`, and `.z0-harness/manifest.json`. Advice only.
-- `-t cursor` alone: 7 files plus the manifest (8 on disk; the same, without the skills), so no skill at all, although the installer still prints `process not enforced on cursor`: Cursor is said to read `.claude/skills`, which only `-t claude-code` lays; not verified.
+- `-t codex,gemini,copilot,cursor`: 10 files the installer counts, plus the manifest (11 on disk): the three skills in `.agents/skills/`, the process, templates and ledger in `_z0-docs/`. Advice only.
+- `-t cursor` alone: 7 files plus the manifest (8 on disk; the same, without the skills), so no skill at all, and the installer says so: `cursor: no skill laid (add -t claude-code to lay .claude/skills, which Cursor also reads); process not enforced`. Cursor is said to read `.claude/skills`, which only `-t claude-code` lays; not verified.
 
 `docs/assistants.md` says per assistant what was checked and when. Each hook, what it refuses, what it logs and how to get past it: `docs/hooks.md`.
 
@@ -85,7 +85,7 @@ Claude Code is the only assistant with hooks in v0.1, and the only one that gets
 - No Python of yours. The hooks and tools run on their own Python 3.12, made by `uv` as one virtual env at `$HOME/.local/share/z0-harness/venv-3.12/`, shared by
   all your projects and outside every project; your `python3` is never read or started. If `uv` is not on your PATH the installer downloads a pinned release into
   `~/.cache/z0-harness/uv/` (or `$XDG_CACHE_HOME`), checks its sha256 and touches nothing else. The first run downloads Python 3.12 (the installer prints "about 30 MB", and "about 20 MB" for uv itself when it is not on your PATH; neither size is measured here). `uninstall` keeps the venv and prints the `rm -rf` line for it.
-- Offline: with `uv` and its Python already there, everything works. With no `uv` and no network, `install` stops before it writes anything and says how to install
+- Offline: with `uv` and its Python already there, everything works. With no `uv` and no network but the kit's Python already built, `status`, `doctor` and an `update` with nothing to make all work (the Python is read from its `pyvenv.cfg`, never run); with it missing, `install` stops before it writes anything and says how to install
   uv yourself (https://docs.astral.sh/uv/). `doctor --offline` and `cache-check --offline` never use the network.
 - Claude Code 2.1.295 or newer for the hooks (checked when `claude` is on your PATH).
 
@@ -99,7 +99,7 @@ npx github:agentum-cloud/z0-harness uninstall
 ```
 
 - `install`: lays the files and merges the hook entries; twice is the same as once; a file of yours in the way is never overwritten.
-  Last line of a real run: `installed z0-harness 0.1.0 (29 files, 9 hook entries; ...) in <project>`.
+  Last line of a real run: `installed z0-harness 0.1.1 (29 files, 9 hook entries; ...) in <project>`.
 - `update`: replaces a file only while it still matches what was installed; an edited file stays and the new copy is written beside it as `<file>.new`.
 - `status`: one line per file (`ok`, `modified`, `missing`) and per hook entry; exit 1 when something is wrong. Real line: `ok       .z0-harness/bin/gate`.
 - `doctor`: judges the setup: Python, uv, each hook wired and as installed, the push gate. Without `--offline` it also makes one short `claude` call to see a hook

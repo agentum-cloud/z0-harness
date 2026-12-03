@@ -13,7 +13,7 @@ v0.1: Claude Code is the only assistant with enforced hooks. For the others the 
 | GitHub Copilot (`copilot`) | `.github/skills`, `.claude/skills`, `.agents/skills` | `.github/agents/*.agent.md` | yes: `preToolUse` can deny; `.github/hooks/*.json`; `subagentStop` | skills (in `.agents/skills`), `_z0-docs/` | all of it |
 
 The kit wires no hooks and installs no agent files for any assistant but Claude Code in v0.1: agent formats differ (Codex agents are a different format) and the input their hooks send is not what our guards read.
-`-t cursor` alone lays no skill (only `_z0-docs/` and the manifest) yet still prints `process not enforced on cursor`.
+`-t cursor` alone lays no skill (only `_z0-docs/` and the manifest) and says so: `cursor: no skill laid (add -t claude-code to lay .claude/skills, which Cursor also reads); process not enforced`.
 
 `pre-push`, `gate` and `merge-check` are plain git and shell, but the engine that holds them is laid only when Claude Code is among the `-t` ids; with `-t codex` alone you get the skills and `_z0-docs/`.
 

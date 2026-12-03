@@ -21,6 +21,8 @@ process.env.UV_PYTHON_INSTALL_DIR ??= out(["--no-config", "python", "dir"]);
 
 export const fakeUv = {
   calls: [],
+  versionInfo: undefined, // what pyvenv.cfg says: the full version, or `3.12` the way uv 0.13 writes it
+
   bin: () => "uv",
   python() {
     return PY312;
@@ -33,7 +35,7 @@ export const fakeUv = {
     assert.ok(!fs.existsSync(dest), "the installer builds in a new sibling folder");
     fs.mkdirSync(path.join(dest, "bin"), { recursive: true });
     fs.symlinkSync(PY312, path.join(dest, "bin/python"));
-    fs.writeFileSync(path.join(dest, "pyvenv.cfg"), `home = ${path.dirname(PY312)}\nimplementation = CPython\nuv = 0.0.0-test\nversion_info = ${PYVERSION}\ninclude-system-site-packages = false\n`);
+    fs.writeFileSync(path.join(dest, "pyvenv.cfg"), `home = ${path.dirname(PY312)}\nimplementation = CPython\nuv = 0.0.0-test\nversion_info = ${fakeUv.versionInfo ?? PYVERSION}\ninclude-system-site-packages = false\n`);
   },
 };
 // a uv that fails the way offline does

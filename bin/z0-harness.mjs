@@ -4,12 +4,11 @@
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { createHash, randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import readline from "node:readline/promises";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createUv, pyvenvVersion } from "./uv.mjs";
+import { createUv, pyvenvVersion, spawnSync, absPathDirs } from "./uv.mjs";
 
 const MARK = "/.z0-harness/";
 
@@ -489,6 +488,14 @@ const present = (text, { event, command }) => {
 };
 
 // ---------------------------------------------------------------- the kit's Python (one venv per user)
+const execFile = (f) => {
+  try {
+    fs.accessSync(f, fs.constants.X_OK);
+    return fs.statSync(f).isFile(); // follows links: a dangling one is not
+  } catch {
+    return false;
+  }
+};
 // What the shared venv is, from metadata only (nothing in it is run): {ok: true, version} or {why}. Fine = a real folder (not a link), a regular pyvenv.cfg made by uv
 // (a `uv` key) with a 3.12 or newer version, and a bin/python that is a file inside it or a link to the uv-managed Python (the path `uv python find --managed-python 3.12`
 // prints, or its realpath; uv.find never installs or downloads anything). Anything else is not ours to run: install rebuilds it, status fails.
@@ -521,8 +528,9 @@ function venvMeta(uv) {
             return null;
           }
         };
-        if (!managed) return { why: "has a bin/python that leaves the folder, and uv cannot say where its managed Python is" };
-        if (to !== managed && (real(to) === null || real(to) !== real(managed))) return { why: `has a bin/python linking to ${clean(to)}, not the uv-managed Python` };
+        // uv gone or offline: the metadata above says it is the kit's 3.12 venv; its python is then fine when it is an executable regular file (never run here)
+        if (!managed && !(version[1] === 12 && execFile(to))) return { why: "has a bin/python that leaves the folder, and uv cannot say where its managed Python is" };
+        if (managed && to !== managed && (real(to) === null || real(to) !== real(managed))) return { why: `has a bin/python linking to ${clean(to)}, not the uv-managed Python` };
       }
     } else if (!bst.isFile()) return { why: "has a bin/python that is not a file" };
     return { ok: true, version };
@@ -943,7 +951,11 @@ function sync(verb, o) {
     return { ok: false, failures: [x.message], kept: side, left, skipped };
   }
 
-  for (const r of chosen) if (r.hooks !== "enforced") log(`process not enforced on ${r.id}: it relies on the agent obeying the skill`);
+  const claudeSkills = chosen.some((r) => r.skills_dir === ".claude/skills"); // Cursor reads these
+  for (const r of chosen) {
+    if (r.hooks === "enforced") continue;
+    log(r.skills_dir === null && !claudeSkills ? `${r.id}: no skill laid (add -t claude-code to lay .claude/skills, which Cursor also reads); process not enforced` : `process not enforced on ${r.id}: it relies on the agent obeying the skill`);
+  }
   for (const s of skipped) log(`skipped (symlink or not a regular file) ${s}`);
   for (const s of sideNames) log(`edited, kept; new copy at ${s}`);
   for (const s of left) log(`left: ${s} (edited, removed from the kit)`);
@@ -1729,8 +1741,7 @@ const GO_TOOLS = [
 ];
 // on PATH = an executable regular file in an ABSOLUTE PATH folder (a relative entry would name a folder of the project); nothing is run
 const onPath = (name, env) =>
-  String(env.PATH ?? "").split(path.delimiter).some((d) => {
-    if (!path.isAbsolute(d)) return false;
+  absPathDirs(env).some((d) => {
     try {
       fs.accessSync(path.join(d, name), fs.constants.X_OK);
       return fs.statSync(path.join(d, name)).isFile();
@@ -1828,7 +1839,7 @@ function switchedOff(target, settingsText, o) {
       if (s === null) return;
       if (s.disableAllHooks === true) out.push({ file, off: true });
       // Claude Code skips the WHOLE project settings.json (our hooks included) when a value fails its schema; this key is the one doctor can judge (the personal file loses only itself)
-      else if (file === SETTINGS && Object.hasOwn(s, "disableAllHooks") && typeof s.disableAllHooks !== "boolean") out.push({ file, type: s.disableAllHooks === null ? "null" : Array.isArray(s.disableAllHooks) ? "an array" : `a ${typeof s.disableAllHooks}` });
+      else if (file === SETTINGS && Object.hasOwn(s, "disableAllHooks") && typeof s.disableAllHooks !== "boolean") out.push({ file, type: s.disableAllHooks === null ? "null" : Array.isArray(s.disableAllHooks) ? "an array" : `${typeof s.disableAllHooks === "object" ? "an" : "a"} ${typeof s.disableAllHooks}` });
     } catch (e) {
       out.push({ file, why: clean(e.message).slice(0, 120) });
     }

@@ -472,7 +472,7 @@ test("the live call never uses the real project: its own CLAUDE_PROJECT_DIR, pac
 test("a wrong type for disableAllHooks in .claude/settings.json: FAILED (Claude Code skips the whole file, our hooks too)", () => {
   // Measured 2026-12-02 on claude 2.1.333 (SessionStart marker oracle): "true", "false" and `model: 5` in .claude/settings.json all gave no hook at all and
   // "These settings did not load, so nothing in them is in effect, including hooks". An unknown key did not.
-  for (const [v, type] of [["true", "a string"], ["false", "a string"], [1, "a number"], [null, "null"], [[], "an array"], [{}, "a object"]]) {
+  for (const [v, type] of [["true", "a string"], ["false", "a string"], [1, "a number"], [null, "null"], [[], "an array"], [{}, "an object"]]) {
     const t = installed();
     fs.writeFileSync(SET(t), JSON.stringify({ ...JSON.parse(rd(SET(t))), disableAllHooks: v }));
     const r = doc(t);

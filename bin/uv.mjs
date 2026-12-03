@@ -1,5 +1,5 @@
 // The kit's own Python: `uv` (found, cached or fetched once) makes a uv-managed Python 3.12 and a virtual env of it. The user's Python is never read, never run.
-import { spawnSync } from "node:child_process";
+import { spawnSync as rawSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -22,6 +22,11 @@ export const UV_HELP = "install uv yourself: https://docs.astral.sh/uv/";
 export const FETCH_MS = 120000;
 export const UV_MS = 180000;
 const BASE = "https://github.com/astral-sh/uv/releases/download/";
+// The ONE rule for PATH (a cloned project is untrusted: a relative or empty entry names a folder of the project, so a `uv`, `claude` or `git` file there would run):
+// only ABSOLUTE entries count. Every child of the installer is started through `spawnSync` below, which hands it a PATH of absolute entries only.
+export const absPathDirs = (env) => String(env.PATH ?? "").split(path.delimiter).filter((d) => d && path.isAbsolute(d));
+export const safeEnv = (env) => (env.PATH === undefined ? env : { ...env, PATH: absPathDirs(env).join(path.delimiter) || "/dev/null/z0-harness-none" });
+export const spawnSync = (cmd, args, opts = {}) => rawSpawn(cmd, args, { ...opts, env: safeEnv(opts.env ?? process.env) });
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 const clean = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u061c\ufeff]/g, "?");
 
@@ -171,10 +176,11 @@ export function parsePyvenv(text) {
   }
   return o;
 }
-// The Python version a pyvenv.cfg claims ([3,12,13]) or null; the venv is ours only if it was made by uv (a `uv` key) and names a 3.x version.
+// The Python version a pyvenv.cfg claims ([3,12,13]; [3,12,0] for `3.12`) or null; the venv is ours only if it was made by uv (a `uv` key) and names a 3.x version.
 export function pyvenvVersion(text) {
   const o = parsePyvenv(text);
   if (!Object.hasOwn(o, "uv")) return null;
-  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(o.version_info ?? o.version ?? "");
-  return m ? [+m[1], +m[2], +m[3]] : null;
+  // uv 0.13 writes `3.12` (no patch): X.Y or X.Y.Z, patch 0 when absent; `3.12.`, `3.12.x`, `3.` are not versions
+  const m = /^(\d+)\.(\d+)(?:\.(\d+)|(?!\.))(?!\d)/.exec(o.version_info ?? o.version ?? "");
+  return m ? [+m[1], +m[2], +(m[3] ?? 0)] : null;
 }

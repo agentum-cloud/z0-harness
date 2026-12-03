@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { tmp } from "./_tmp.mjs";
 import { PY312, KITVENV, ensureKit, fakeUv, realUv } from "./_uv.mjs";
 import { install, update, uninstall, status, cacheCheck } from "../bin/z0-harness.mjs";
-import { createUv, UV_ASSETS, UV_VERSION } from "../bin/uv.mjs";
+import { createUv, UV_ASSETS, UV_VERSION, pyvenvVersion } from "../bin/uv.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIX = path.join(HERE, "fixtures/content");
@@ -579,5 +579,100 @@ test("every shipped script re-execs on the shared venv with -I -B and the unusab
     const r = spawnSync(script, [], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: bad } });
     assert.equal(r.status, 1, bad);
     assert.equal(r.stderr, MISSING + "\n", bad);
+  }
+});
+
+// ---------------------------------------------------------------- story 25: a working shared venv needs no uv (plane, no network, uv gone)
+test("a working shared venv with uv gone or offline is fine: status ok, update changes nothing and asks for no uv; absent, dangling, not 3.12 or not executable still FAILED", () => {
+  const nouv = { bin: () => "uv", find: () => null, python: () => { throw new Error("uv was asked for Python"); }, venv: () => { throw new Error("uv was asked for a venv"); } };
+  const NOEXEC = tmp();
+  const p1 = proj();
+  assert.equal(go(install, p1).ok, true);
+  const st = go(status, p1, { uv: nouv });
+  assert.equal(st.ok, true, st.text);
+  assert.doesNotMatch(st.text, /FAILED|UNCHECKED/);
+  const up = go(update, p1, { uv: nouv });
+  assert.equal(up.ok, true, up.text);
+  assert.match(go(status, p1, { uv: nouv }).text, /the kit's Python .* \(python 3\.12/);
+  const bads = [
+    ["missing", () => fs.rmSync(KITVENV, { recursive: true, force: true }), /is missing/],
+    ["a dangling python link", () => (fs.rmSync(KITPY), fs.symlinkSync("/nonexistent/python3.12", KITPY)), /uv cannot say/],
+    ["a python that is not executable", () => (fs.rmSync(KITPY), w(path.join(NOEXEC, "python"), "x\n", 0o644), fs.symlinkSync(path.join(NOEXEC, "python"), KITPY)), /uv cannot say/],
+    ["a venv of Python 3.13", () => w(path.join(KITVENV, "pyvenv.cfg"), "home = /x\nuv = 0.1.0\nversion_info = 3.13.1\n"), /uv cannot say/],
+  ];
+  for (const [name, make, re] of bads) {
+    ensureKit();
+    make();
+    const s = go(status, p1, { uv: nouv });
+    assert.equal(s.ok, false, name);
+    assert.match(s.text, re, name);
+    assert.throws(() => go(update, p1, { uv: nouv }), /uv was asked/, name); // it needs uv, and says so
+    fs.rmSync(KITVENV, { recursive: true, force: true });
+    ensureKit();
+  }
+});
+
+// ---------------------------------------------------------------- story 25: a relative or empty PATH entry is never searched (a cloned project can hold `uv`, `claude`, `git`, `sh`)
+test("PATH = `.:` + absolute folders: a uv, claude, git, sh or tar file in the project is never run by install, update, status, doctor, cache-check or uv.bin", async () => {
+  const out = tmp();
+  const t = proj();
+  for (const n of ["uv", "claude", "git", "sh", "tar"]) w(path.join(t, n), `#!/bin/sh\n: > '${path.join(out, n)}'\nexit 0\n`, 0o755);
+  const old = { cwd: process.cwd(), PATH: process.env.PATH };
+  const dirs = ["/usr/bin", "/bin"]; // git, sh, tar live here; no real uv or claude
+  const L = [];
+  const mainRun = (args) => import("../bin/z0-harness.mjs").then((m) => m.main(args, { log: (s) => L.push(s), err: (s) => L.push(s) }));
+  try {
+    for (const path_ of [[".", ...dirs], ["", ...dirs], ["./", "bin", ...dirs]]) {
+      process.env.PATH = path_.join(path.delimiter);
+      process.chdir(t);
+      // the real uv (no seam): only the relative entry could name a uv here, and the cache and the network are not touched
+      assert.throws(() => createUv({ platform: "linux", arch: "x64", home: tmp(), env: { PATH: process.env.PATH, XDG_CACHE_HOME: tmp() }, fetch: () => { throw new Error("offline"); } }).bin(() => {}), /offline/);
+      assert.equal(createUv({ home: tmp(), env: { PATH: process.env.PATH, XDG_CACHE_HOME: tmp() } }).find(), null);
+      for (const args of [["install", "-t", "claude-code", "-y"], ["update"], ["status"], ["doctor", "--offline"], ["cache-check"], ["uninstall"]]) await mainRun([...args, "--directory", t]);
+      process.chdir(old.cwd);
+    }
+  } finally {
+    process.chdir(old.cwd);
+    process.env.PATH = old.PATH;
+  }
+  assert.deepEqual(fs.readdirSync(out), [], `a file of the project ran: ${L.join("\n").slice(0, 600)}`);
+  assert.ok(L.some((l) => /claude not found|installed z0-harness|status|ok/.test(l)), "the commands did run");
+});
+
+// ---------------------------------------------------------------- story 25 fix: uv 0.13 writes `version_info = 3.12` (no patch)
+test("pyvenv.cfg versions: X.Y and X.Y.Z are read (patch 0 when absent); 3.11, `3.12.`, `3.`, `3.12.x`, no uv key are refused", () => {
+  const v = (x, uv = "uv = 0.13.12\n") => pyvenvVersion(`home = /x\n${uv}version_info = ${x}\n`);
+  assert.deepEqual(v("3.12"), [3, 12, 0]);
+  assert.deepEqual(v("3.12.13"), [3, 12, 13]);
+  assert.deepEqual(v("3.12.13.final.0"), [3, 12, 13]);
+  assert.deepEqual(v("3.13"), [3, 13, 0]);
+  assert.deepEqual(v("3.11"), [3, 11, 0]);
+  for (const bad of ["3.12.", "3.", "3", "3.12.x", "", "x.y", "3..12"]) assert.equal(v(bad), null, bad);
+  assert.equal(v("3.12", ""), null, "not made by uv");
+  assert.deepEqual(pyvenvVersion("uv = 1\nversion = 3.12\n"), [3, 12, 0], "the `version` key too");
+});
+
+test("a venv that uv wrote with `version_info = 3.12` is adopted: install builds it, status and update are ok, a 3.11 one is refused", () => {
+  const t = proj();
+  fs.rmSync(KITVENV, { recursive: true, force: true });
+  fakeUv.versionInfo = "3.12";
+  try {
+    const r = go(install, t);
+    assert.equal(r.ok, true, r.text);
+    assert.match(rd(path.join(KITVENV, "pyvenv.cfg")), /^version_info = 3\.12$/m);
+    const st = go(status, t);
+    assert.equal(st.ok, true, st.text);
+    assert.match(st.text, /python 3\.12\.0, read from pyvenv\.cfg/);
+    const n = fakeUv.calls.length;
+    assert.equal(go(update, t).ok, true);
+    assert.equal(fakeUv.calls.length, n, "update did not rebuild a good venv");
+    w(path.join(KITVENV, "pyvenv.cfg"), "home = /x\nuv = 0.13.12\nversion_info = 3.11\n");
+    const bad = go(status, t);
+    assert.equal(bad.ok, false);
+    assert.match(bad.text, /older than 3\.12/);
+  } finally {
+    fakeUv.versionInfo = undefined;
+    fs.rmSync(KITVENV, { recursive: true, force: true });
+    ensureKit();
   }
 });
