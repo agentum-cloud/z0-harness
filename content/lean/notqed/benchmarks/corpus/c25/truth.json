@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 8,
+  "location": "register_keeps_others",
+  "explanation": "The theorem holds under `Fresh reg id`, which only the surrounding system can guarantee (ids are never reused). The docstring says registering never loses a registration and does not list the assumption. With a reused id the old entry is replaced. The unlisted assumption is the defect; it needs a conformance test.",
+  "split": "dev",
+  "difficulty": 3
+}

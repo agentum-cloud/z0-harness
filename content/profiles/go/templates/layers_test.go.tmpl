@@ -1,0 +1,195 @@
+// Layer rule as a test (z0-harness go profile). Copy to e.g. internal/arch/layers_test.go and drop the .tmpl.
+// It reads _z0-docs/profile.json (module, grain, layers; top layer first) and fails when a package imports a layer ABOVE its own.
+// A node is a package folded to `grain` path segments; a layer entry is a node or a path prefix of nodes (the longest wins);
+// a node in no layer is not judged. Standard library only. Needs `go` on PATH; run from anywhere inside the module.
+// It FAILS rather than pass without judging: an empty or wrong `module`, or `layers` of which no entry matches a package. `layers: []` passes
+// and says (go test -v) that it judged nothing. _z0-docs/profile.json should sit inside the module, or go may reuse a cached result after an edit.
+package arch_test
+
+import (
+	"encoding/json"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type profile struct {
+	Module string          `json:"module"`
+	Grain  json.RawMessage `json:"grain"`
+	Layers [][]string      `json:"layers"`
+}
+
+// the folder of the process records (one constant)
+const docsDir = "_z0-docs"
+
+type pkg struct {
+	ImportPath string
+	Imports    []string
+	Module     *struct{ Path string }
+}
+
+func loadProfile(t *testing.T) profile {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		b, err := os.ReadFile(filepath.Join(dir, docsDir, "profile.json"))
+		if err == nil {
+			var p profile
+			if err := json.Unmarshal(b, &p); err != nil {
+				t.Fatalf("_z0-docs/profile.json: %v", err)
+			}
+			return p
+		}
+		if up := filepath.Dir(dir); up != dir {
+			dir = up
+			continue
+		}
+		t.Skip("no _z0-docs/profile.json above the test: no layer rule to check")
+		return profile{}
+	}
+}
+
+func (p profile) depth(first string) int {
+	var n int
+	if json.Unmarshal(p.Grain, &n) == nil && n > 0 {
+		return n
+	}
+	var m map[string]int
+	if json.Unmarshal(p.Grain, &m) == nil {
+		if d, ok := m[first]; ok {
+			return d
+		}
+		if d, ok := m["*"]; ok {
+			return d
+		}
+	}
+	return 2
+}
+
+func (p profile) node(rel string) string {
+	segs := strings.Split(strings.Trim(rel, "/"), "/")
+	if rel == "" {
+		return "."
+	}
+	if d := p.depth(segs[0]); d < len(segs) {
+		segs = segs[:d]
+	}
+	return strings.Join(segs, "/")
+}
+
+// layer is the index of the layer of a node (0 = top), or -1.
+func (p profile) layer(node string) int {
+	best, hit := -1, -1
+	for i, l := range p.Layers {
+		for _, e := range l {
+			e = strings.Trim(e, "/")
+			if (node == e || strings.HasPrefix(node, e+"/")) && len(e) > best {
+				best, hit = len(e), i
+			}
+		}
+	}
+	return hit
+}
+
+// openSources opens every folder and Go file of the module. go caches a test result by what the TEST itself opens, not by what `go list` reads:
+// without this, a violation added in another package is answered with a cached "ok".
+func openSources(root string) {
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // a folder nobody can read: go list reports it if it matters
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != root && (strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "vendor" || name == "node_modules") {
+				return filepath.SkipDir
+			}
+		} else if d.Type().IsRegular() && (name == "go.mod" || strings.HasSuffix(name, ".go")) {
+			if f, err := os.Open(path); err == nil {
+				f.Close()
+			}
+		}
+		return nil
+	})
+}
+
+func TestImportLayers(t *testing.T) {
+	p := loadProfile(t)
+	p.Module = strings.TrimRight(strings.TrimSpace(p.Module), "/")
+	if p.Module == "" {
+		t.Fatal("_z0-docs/profile.json: module is empty, nothing can be judged: set it to the module line of go.mod")
+	}
+	root, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}").Output()
+	if err != nil {
+		t.Fatalf("go list -m: %v", err)
+	}
+	openSources(strings.TrimSpace(string(root)))
+	cmd := exec.Command("go", "list", "-json", "./...")
+	cmd.Dir = strings.TrimSpace(string(root))
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list: %v", err)
+	}
+	var pkgs []pkg
+	dec := json.NewDecoder(strings.NewReader(string(out)))
+	for dec.More() {
+		var q pkg
+		if err := dec.Decode(&q); err != nil {
+			t.Fatalf("go list output: %v", err)
+		}
+		pkgs = append(pkgs, q)
+	}
+	rel := func(path string) (string, bool) {
+		if path == p.Module {
+			return "", true
+		}
+		if strings.HasPrefix(path, p.Module+"/") {
+			return path[len(p.Module)+1:], true
+		}
+		return "", false
+	}
+	var bad []string
+	listed, matched, actual := 0, false, ""
+	for _, q := range pkgs {
+		if actual == "" && q.Module != nil {
+			actual = q.Module.Path
+		}
+		r, ok := rel(q.ImportPath)
+		if !ok {
+			continue
+		}
+		from := p.node(r)
+		listed++
+		matched = matched || p.layer(from) >= 0
+		for _, imp := range q.Imports {
+			ir, ok := rel(imp)
+			if !ok {
+				continue
+			}
+			to := p.node(ir)
+			lf, lt := p.layer(from), p.layer(to)
+			if from != to && lf >= 0 && lt >= 0 && lt < lf {
+				bad = append(bad, from+" (layer "+strconv.Itoa(lf+1)+") imports "+to+" (layer "+strconv.Itoa(lt+1)+"): "+q.ImportPath+" -> "+imp)
+			}
+		}
+	}
+	if listed == 0 {
+		t.Fatalf("nothing judged: _z0-docs/profile.json says module %q but no listed package is under it (go list reports module %q)", p.Module, actual)
+	}
+	if len(p.Layers) == 0 {
+		t.Log("_z0-docs/profile.json: layers is empty, so this test judged nothing")
+	} else if !matched {
+		t.Fatalf("nothing judged: no entry of layers in _z0-docs/profile.json matches a package of module %q (an entry is a node at the configured grain, or a path prefix of nodes)", p.Module)
+	}
+	sort.Strings(bad)
+	for _, b := range bad {
+		t.Error(b)
+	}
+}

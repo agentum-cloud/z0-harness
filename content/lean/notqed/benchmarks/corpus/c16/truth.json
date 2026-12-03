@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 9,
+  "location": "sub_then_add",
+  "explanation": "The docstring says the hypothesis `b ≤ a` is not needed and is only kept for readability. It is needed: without it truncated subtraction makes the statement false (a = 2, b = 5), and the proof uses it.",
+  "split": "heldout",
+  "difficulty": 1
+}

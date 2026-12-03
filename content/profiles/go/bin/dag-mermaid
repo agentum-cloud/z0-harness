@@ -1,0 +1,111 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""dag-mermaid [FILE | -] [--config _z0-docs/profile.json] [--top N] [--tests]: the import graph of a Go module as Mermaid text.
+
+Reads `go list -json ./...`; prints one `flowchart TD` (paste it in a Markdown fence or a Mermaid viewer). One box per node (a package
+folded to `grain` path segments), one arrow per import between nodes. Nodes and arrows of an import cycle are red and the arrows dashed.
+At most N nodes (--top, default 60; the best connected ones), so the text stays small; the first line is then a comment that says so.
+Box names are ids n1, n2, ...; the label shows only letters, digits and `_ . / -` (anything else becomes `?`): a package name from a cloned
+repository never injects Mermaid syntax. Exit 0, 2 on bad input. Python 3.12+, stdlib only. `--test` runs on a fixture module.
+"""
+import importlib.util
+import os
+import sys
+
+
+def _lib():
+    sys.dont_write_bytecode = True  # the library next to the tool leaves no .pyc in the project
+    try:
+        spec = importlib.util.spec_from_file_location("_golist", os.path.join(os.path.dirname(os.path.realpath(__file__)), "_golist.py"))
+        m = importlib.util.module_from_spec(spec)
+        sys.modules["_golist"] = m
+        spec.loader.exec_module(m)
+        return m
+    except Exception as e:
+        sys.stderr.write("%s: cannot load _golist.py: %s\n" % (os.path.basename(__file__), type(e).__name__))
+        sys.exit(2)
+
+
+G = _lib()
+import re
+
+LABEL = re.compile(r"[^0-9A-Za-z_./-]")
+
+
+def render(g, cfg, top):
+    deg = {a: len(g.edges[a]) + sum(1 for b in g.edges if a in g.edges[b]) for a in g.nodes}
+    keep = sorted(g.nodes, key=lambda n: (-deg[n], n))[:top]
+    keep = sorted(keep)
+    ids = {a: "n%d" % (i + 1) for i, a in enumerate(keep)}
+    ring = {}
+    for c in g.cycles():
+        for a in c:
+            ring[a] = tuple(c)
+    L = ["%%%% showing %d of %d nodes" % (len(keep), len(g.nodes))] if len(keep) < len(g.nodes) else []
+    L.append("flowchart TD")
+    for a in keep:
+        L.append('  %s["%s"]' % (ids[a], LABEL.sub("?", a)))
+    red, n = [], 0
+    for a in keep:
+        for b in sorted(g.edges[a]):
+            if b not in ids:
+                continue
+            if a in ring and ring.get(b) == ring[a]:
+                L.append("  %s -.-> %s" % (ids[a], ids[b]))
+                red.append(n)
+            else:
+                L.append("  %s --> %s" % (ids[a], ids[b]))
+            n += 1
+    if ring:
+        L.append("  classDef cyc fill:#fdd,stroke:#c00,color:#600")
+        L.append("  class %s cyc" % ",".join(ids[a] for a in keep if a in ring))
+        if red:
+            L.append("  linkStyle %s stroke:#c00,stroke-width:2px" % ",".join(str(i) for i in red))
+    return L, 0
+
+
+def _test():
+    me = os.path.abspath(__file__)
+
+    def checks(rc, out, err):
+        ls = out.splitlines()
+        assert rc == 0 and err == "", (rc, err)
+        assert ls[0] == "flowchart TD" and ls[1] == '  n1["cmd/other"]' and ls[4] == '  n4["internal/app"]', ls[:5]
+        assert "  n5 -.-> n6" in ls and "  n6 -.-> n5" in ls, out  # cache <-> store, the cycle
+        assert "  n3 --> n4" in ls and "  n7 --> n4" in ls, out
+        assert "  classDef cyc fill:#fdd,stroke:#c00,color:#600" in ls and "  class n5,n6 cyc" in ls, out
+        assert ls[-1] == "  linkStyle 7,8 stroke:#c00,stroke-width:2px" and len(ls) == 21, (len(ls), out)
+    G.tool_test("dag-mermaid", me, [], checks)
+    import json
+    import re
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        f, cp = os.path.join(d, "l.json"), os.path.join(d, "p.json")
+        json.dump(dict(G.FIXTURE_CONFIG, layers=[]), open(cp, "w"))
+        # a package name that tries to close the label and add Mermaid syntax: every line of the output is still one of our shapes
+        evil = {'cmd/x"]; click n1 call alert()': ([], 1), "cmd/y": (['cmd/x"]; click n1 call alert()'], 1)}
+        open(f, "w").write(G.fixture_text(evil))
+        rc, out, err = G.run_tool(me, [f, "--config", cp, "--top", "100"])
+        shapes = re.compile(r'flowchart TD|  n\d+\["[0-9A-Za-z_./?-]*"\]|  n\d+ (-->|-\.->) n\d+|  classDef cyc .*|  class [n0-9,]+ cyc|  linkStyle [0-9,]+ .*')
+        assert rc == 0 and out.splitlines() and all(shapes.fullmatch(x) for x in out.splitlines()), out
+        # two separate rings joined by one edge: the joining edge is NOT a cycle edge
+        pk = {"a/x": (["b/x"], 1), "b/x": (["a/x", "c/x"], 1), "c/x": (["d/x"], 1), "d/x": (["c/x"], 1)}
+        open(f, "w").write(G.fixture_text_of(pk))
+        rc, out, err = G.run_tool(me, [f, "--config", cp, "--top", "100"])
+        ls = out.splitlines()
+        assert "  n2 --> n3" in ls and "  n1 -.-> n2" in ls and "  n3 -.-> n4" in ls and "  linkStyle 0,1,3,4 stroke:#c00,stroke-width:2px" in ls, out
+        # --top keeps the best connected nodes and says so
+        open(f, "w").write(G.fixture_text())
+        rc, out, err = G.run_tool(me, [f, "--config", cp, "--top", "3"])
+        assert out.splitlines()[0] == "%% showing 3 of 7 nodes" and out.count('["') == 3, out
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    else:
+        sys.exit(G.main("dag-mermaid", sys.argv[1:], render, top=60))

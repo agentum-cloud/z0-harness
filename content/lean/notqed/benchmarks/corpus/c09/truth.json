@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "The law is stated for any nonempty queue and proved. The stack control fails it on a concrete queue, and the example satisfies the hypothesis.",
+  "split": "dev",
+  "difficulty": 1
+}

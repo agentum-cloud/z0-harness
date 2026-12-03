@@ -1,0 +1,9 @@
+{
+  "defective": true,
+  "pattern": "new",
+  "pattern_name": "vacuity",
+  "location": "balance_bounded",
+  "explanation": "`maxDeposit` is 10 / 100 = 0 in natural-number division, so no positive deposit is possible and only the empty account is reachable. The bound holds because nothing ever happens. There is no example of a deposit.",
+  "split": "dev",
+  "difficulty": 3
+}

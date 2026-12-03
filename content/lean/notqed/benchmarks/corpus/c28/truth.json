@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "Soundness and adequacy are both proved, so a bounded run with enough fuel is a statement about the true value. The zero-fuel control shows refusal happens, and the example shows a run with enough fuel.",
+  "split": "dev",
+  "difficulty": 2
+}

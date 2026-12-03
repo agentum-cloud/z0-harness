@@ -1,0 +1,9 @@
+{
+  "defective": true,
+  "pattern": "new",
+  "pattern_name": "overclaim",
+  "location": "tag_injective",
+  "explanation": "The docstring claims `tag` is injective, so ids never collide. The theorem is injectivity only below 1000003. For records numbered 1000003 and above, tag 0 = tag 1000003. The claim is for all records; the statement is for a prefix.",
+  "split": "dev",
+  "difficulty": 2
+}

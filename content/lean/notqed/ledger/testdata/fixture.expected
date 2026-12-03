@@ -1,0 +1,10 @@
+rows read: 3 (ledger/testdata/fixture.jsonl)
+
+round  verdict        findings  blocks-merge  fix-before-use  record  patterns
+1      do-not-merge          2             1               0       1  1, new:vacuity
+2      merge                 1             0               1       0  4
+
+rounds per merge verdict (counting from the first round after the previous merge): 2
+
+by pattern: 1=1, 4=1, new:vacuity=1
+totals: 3 findings in 2 rounds; blocks-merge=1, fix-before-use=1, record=1; fixed=2, accepted-as-limit=1, disputed-by-author-and-reviewer-agreed=0

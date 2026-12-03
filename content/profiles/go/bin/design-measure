@@ -1,0 +1,76 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""design-measure [FILE | -] [--config _z0-docs/profile.json] [--top N] [--tests]: size and coupling of each node of a Go module, ranked.
+
+Reads `go list -json ./...`. For a node (a package folded to `grain` path segments, _z0-docs/profile.json): packages, Go files, fan-in
+(nodes that import it), fan-out (nodes it imports), reach (nodes it depends on through any chain). Ranked by fan-in + fan-out, then files:
+the N most coupled nodes, the ones a change is most likely to ripple through. A header line says whether the node graph is a DAG and its
+propagation cost (the mean share of the nodes a change can reach, 0 to 1; lower is easier to change). Exit 0, 2 on bad input.
+Not included: co-change from the commit log (use `git log --name-only`). Python 3.12+, stdlib only. `--test` runs on a fixture module.
+"""
+import importlib.util
+import os
+import sys
+
+
+def _lib():
+    sys.dont_write_bytecode = True  # the library next to the tool leaves no .pyc in the project
+    try:
+        spec = importlib.util.spec_from_file_location("_golist", os.path.join(os.path.dirname(os.path.realpath(__file__)), "_golist.py"))
+        m = importlib.util.module_from_spec(spec)
+        sys.modules["_golist"] = m
+        spec.loader.exec_module(m)
+        return m
+    except Exception as e:
+        sys.stderr.write("%s: cannot load _golist.py: %s\n" % (os.path.basename(__file__), type(e).__name__))
+        sys.exit(2)
+
+
+G = _lib()
+
+
+def render(g, cfg, top):
+    ca, reach, n = g.fan_in(), g.reach(), len(g.nodes)
+    cyc = g.cycles()
+    pc = sum(reach.values()) / float(n * n)
+    L = ["design-measure: %d nodes, %d edges, %s, propagation cost %.2f; most coupled first (grain %s)" % (
+        n, sum(len(v) for v in g.edges.values()), "%d import cycles" % len(cyc) if cyc else "a DAG", pc, cfg["grain"])]
+    L.append("  in  out reach pkgs files  node")
+    key = lambda a: (-(ca[a] + len(g.edges[a])), -g.nodes[a]["files"], a)
+    for a in sorted(g.nodes, key=key)[:top]:
+        L.append("  %2d %4d %5d %4d %5d  %s" % (ca[a], len(g.edges[a]), reach[a], g.nodes[a]["pkgs"], g.nodes[a]["files"], a))
+    return L, 0
+
+
+def _test():
+    me = os.path.abspath(__file__)
+
+    def checks(rc, out, err):
+        ls = out.splitlines()
+        assert rc == 0 and err == "", (rc, err)
+        assert ls[0] == "design-measure: 7 nodes, 10 edges, 1 import cycles, propagation cost 0.39; most coupled first (grain 2)", ls[0]
+        assert ls[2].split() == ["2", "2", "2", "1", "3", "internal/app"], ls[2]
+        assert [x.split()[-1] for x in ls[2:]] == ["internal/app", "internal/store", "internal/util", "internal/cache", "cmd/tool", "cmd/other", "cmd/third"], ls
+    G.tool_test("design-measure", me, [], checks)
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        f, cp = os.path.join(d, "l.json"), os.path.join(d, "p.json")
+        json.dump(G.FIXTURE_CONFIG, open(cp, "w"))
+        open(f, "w").write(G.fixture_text())
+        rc, out, err = G.run_tool(me, [f, "--config", cp, "--top", "2"])
+        assert rc == 0 and len(out.splitlines()) == 4 and out.splitlines()[-1].endswith("internal/store"), out
+        json.dump(dict(G.FIXTURE_CONFIG, grain=1), open(cp, "w"))  # a coarser grain folds the nodes: cmd and internal
+        rc, out, err = G.run_tool(me, [f, "--config", cp])
+        assert out.splitlines()[0].startswith("design-measure: 2 nodes, 1 edges, a DAG,") and out.splitlines()[0].endswith("(grain 1)"), out
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    else:
+        sys.exit(G.main("design-measure", sys.argv[1:], render))

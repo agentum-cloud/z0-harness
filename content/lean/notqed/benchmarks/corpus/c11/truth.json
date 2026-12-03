@@ -1,0 +1,9 @@
+{
+  "defective": true,
+  "pattern": "new",
+  "pattern_name": "vacuity",
+  "location": "total_stays_aligned",
+  "explanation": "`accept` needs n % 4 = 0 and n % 6 = 3, which cannot both hold (the first makes n even, the second odd). No batch is ever accepted, so the theorem is true because its premise `addBatch total n = some t` is unsatisfiable. There is no example of an accepted batch.",
+  "split": "dev",
+  "difficulty": 3
+}

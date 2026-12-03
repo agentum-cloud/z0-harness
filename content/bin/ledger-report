@@ -1,0 +1,207 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""ledger-report [ledger.tsv]: totals of _z0-docs/ledger.tsv by model, by story and by role, and the mean units per implementer.
+Without an argument it reads <CLAUDE_PROJECT_DIR or the current directory>/_z0-docs/ledger.tsv. Read only. Python 3.12+, stdlib only.
+
+For each `agent` only the LAST row counts: a stop that is blocked once fires the ledger hook twice for the same agent.
+Rows that do not have the 13 columns or whose numbers are not whole numbers are skipped and counted. `--test` runs on fixtures only.
+"""
+import os
+import re
+import stat
+import sys
+import tempfile
+
+DOCS = "_z0-docs"  # the folder of the process records (one constant)
+COLS = "date story role agent model input cache_read write_5m write_1h output calls units note".split()
+NUM = COLS[5:12]
+HEADER = "\t".join(COLS)
+NOTE = "units ignore the >100k-prompt price tier of Haiku 5.5; measured on one machine: Haiku units about 60 % low"
+NUMBER = re.compile(r"[0-9]{1,18}\Z")  # a whole number of at most 18 digits: a longer cell is hostile (int() fails past 4300 digits, sums overflow floats)
+SUM = NUM[:-1] + ["units"]  # the columns shown per group, plus a count of agents
+
+
+_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")  # C0 incl. ESC, DEL, C1, line separators, bidi marks
+
+
+def clean(x):
+    """Text for a terminal: a ledger is committed with the project, so a cloned repo must not be able to send escape sequences."""
+    return _CTRL.sub(" ", str(x))
+
+
+def read_text(path):
+    """The file's text, or None for a missing file, a directory, a FIFO (never blocks)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, TypeError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def parse(text):
+    """(last row per agent as a dict, number of bad rows, number of superseded rows)."""
+    last, bad, superseded = {}, 0, 0
+    for ln in text.split("\n"):
+        if not ln.strip() or ln == HEADER:
+            continue
+        c = ln.rstrip("\r").split("\t")
+        row = dict(zip(COLS, c))
+        if len(c) != len(COLS) or not all(NUMBER.match(c[COLS.index(k)]) for k in NUM) or not row["agent"]:
+            bad += 1
+            continue
+        for k in NUM:
+            row[k] = int(row[k])
+        if row["agent"] in last:
+            superseded += 1
+        last[row["agent"]] = row
+    return last, bad, superseded
+
+
+def group(rows, key):
+    g = {}
+    for r in rows:
+        t = g.setdefault(r[key], dict({k: 0 for k in SUM}, agents=0))
+        t["agents"] += 1
+        for k in SUM:
+            t[k] += r[k]
+    return g
+
+
+def report(text):
+    last, bad, superseded = parse(text)
+    rows = list(last.values())
+    impl = [r for r in rows if "implementer" in r["role"]]
+    which = 'role contains "implementer"'
+    if not impl:
+        impl = [r for r in rows if "reviewer" not in r["role"]]
+        which = 'all roles without "reviewer" (no role contains "implementer")'
+    return {"agents": len(rows), "bad": bad, "superseded": superseded,
+            "total": group([dict(r, all="all") for r in rows], "all").get("all", dict({k: 0 for k in SUM}, agents=0)),
+            "model": group(rows, "model"), "story": group(rows, "story"), "role": group(rows, "role"),
+            "mean_which": which, "mean_n": len(impl), "mean_units": (sum(r["units"] for r in impl) / len(impl)) if impl else None}
+
+
+def render(rep, path):
+    head = ["name", "agents"] + SUM
+    out = ["ledger %s: %d agents (last row per agent), %d older rows ignored, %d bad rows skipped" % (clean(path), rep["agents"], rep["superseded"], rep["bad"]), NOTE]
+
+    def table(title, g):
+        rows = [[clean(n), str(t["agents"])] + [str(t[k]) for k in SUM] for n, t in sorted(g.items(), key=lambda kv: (-kv[1]["units"], kv[0]))]
+        w = [max(len(x[i]) for x in [head] + rows) for i in range(len(head))]
+        out.append("")
+        out.append(title)
+        for r in [head] + rows:
+            out.append("  " + "  ".join(c.ljust(w[0]) if i == 0 else c.rjust(w[i]) for i, c in enumerate(r)))
+
+    table("total", {"all": rep["total"]})
+    for k in ("model", "story", "role"):
+        table("by " + k, rep[k])
+    out.append("")
+    m = rep["mean_units"]
+    out.append("mean units per implementer (%s): %s over %d agents" % (rep["mean_which"], "-" if m is None else "%.1f" % m, rep["mean_n"]))
+    return "\n".join(out) + "\n"
+
+
+def _test():
+    import subprocess
+    row = lambda *c: "\t".join(str(x) for x in c)
+    #        date  story role agent model in cr w5 w1 out calls units note
+    a1_old = row("d", "7", "implementer", "a1", "sonnet-5-5", 100, 1000, 0, 0, 10, 5, 250, "SubagentStop")
+    a1 = row("d", "7", "implementer", "a1", "sonnet-5-5", 10, 100, 20, 40, 5, 3, 200, "SubagentStop")
+    a2 = row("d", "7", "reviewer", "a2", "opus-5-5", 1, 2, 3, 4, 5, 6, 70, "SubagentStop")
+    a3 = row("d", "8", "implementer", "a3", "opus-5-5", 30, 300, 0, 0, 15, 9, 400, "SubagentStop")
+    a4 = row("d", "8", "implementer", "a4", "sonnet-5-5", 5, 0, 0, 0, 2, 1, 100, "SubagentStop")
+    bad = [row("d", "7"), row("d", "7", "implementer", "a5", "m", "x", 0, 0, 0, 0, 0, 0, "n"), row("d", "7", "implementer", "a6", "m", -1, 0, 0, 0, 0, 0, 0, "n"),
+           row("d", "7", "implementer", "", "m", 1, 0, 0, 0, 0, 0, 0, "n"), row("d", "7", "implementer", "a7", "m", "１", 0, 0, 0, 0, 0, 0, "n"),
+           row("d", "7", "implementer", "a8", "m", 1, 0, 0, 0, 0, 0, 0, "n", "extra")]
+    text = "\n".join([HEADER, a1_old, a2, a3, bad[0], a1, "", HEADER, bad[1], bad[2], a4, bad[3], bad[4], bad[5]])  # no final newline
+    rep = report(text)
+    # hand sums over a1 (the LAST row), a2, a3, a4:
+    # input 10+1+30+5 = 46; cache_read 100+2+300+0 = 402; write_5m 20+3+0+0 = 23; write_1h 40+4 = 44; output 5+5+15+2 = 27;
+    # calls 3+6+9+1 = 19; units 200+70+400+100 = 770
+    assert (rep["agents"], rep["bad"], rep["superseded"]) == (4, 6, 1), rep
+    assert rep["total"] == {"agents": 4, "input": 46, "cache_read": 402, "write_5m": 23, "write_1h": 44, "output": 27, "calls": 19, "units": 770}, rep["total"]
+    assert {k: v["units"] for k, v in rep["model"].items()} == {"sonnet-5-5": 300, "opus-5-5": 470}  # a1+a4; a2+a3
+    assert {k: v["units"] for k, v in rep["story"].items()} == {"7": 270, "8": 500}  # a1+a2; a3+a4
+    assert {k: (v["agents"], v["units"]) for k, v in rep["role"].items()} == {"implementer": (3, 700), "reviewer": (1, 70)}
+    assert rep["mean_n"] == 3 and abs(rep["mean_units"] - 700 / 3) < 1e-9 and "implementer" in rep["mean_which"]  # (200+400+100)/3 = 233.3
+    # hostile numbers: a 5000-digit cell and a 400-digit units cell are bad rows (no traceback); 18 digits is the longest good cell, 19 is bad
+    big = "\n".join([HEADER, a2, row("d", "7", "implementer", "h1", "m", "9" * 5000, 0, 0, 0, 0, 0, 0, "n"), row("d", "7", "implementer", "h2", "m", 1, 0, 0, 0, 0, 0, "9" * 400, "n"),
+                     row("d", "7", "implementer", "h3", "m", "9" * 19, 0, 0, 0, 0, 0, 0, "n"), row("d", "7", "implementer", "h4", "m", "9" * 18, 0, 0, 0, 0, 0, 7, "n")])
+    rb = report(big)
+    assert (rb["agents"], rb["bad"]) == (2, 3) and rb["mean_units"] == 7 and rb["total"]["input"] == 1 + 10 ** 18 - 1, rb
+    with tempfile.TemporaryDirectory() as d:
+        bp = os.path.join(d, "big.tsv")
+        open(bp, "w").write(big)
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), bp], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 0 and r.stderr == "" and "3 bad rows skipped" in r.stdout, (r.returncode, r.stderr[-300:])
+    # without any implementer: all non-reviewer rows, and the header says so
+    r2 = report("\n".join([HEADER, a2, row("d", "9", "lead", "z", "m", 1, 1, 1, 1, 1, 1, 30, "n"), row("d", "9", "helper", "y", "m", 1, 1, 1, 1, 1, 1, 50, "n")]))
+    assert r2["mean_n"] == 2 and r2["mean_units"] == 40 and "no role contains" in r2["mean_which"], r2
+    r3 = report(HEADER + "\n")
+    assert r3["agents"] == 0 and r3["mean_units"] is None and r3["total"]["units"] == 0
+    assert "mean units per implementer" in render(r3, "x") and ": - over 0 agents" in render(r3, "x")
+    txt = render(rep, "L")
+    assert txt.splitlines()[1] == NOTE and "\nunits ignore the >100k-prompt price tier of Haiku 5.5; measured on one machine: Haiku units about 60 % low\n" in txt
+    assert NOTE in render(r3, "x"), "also on an empty ledger"
+    assert "4 agents" in txt and "1 older rows ignored" in txt and "6 bad rows skipped" in txt and "770" in txt and "233.3" in txt, txt
+    # terminal escapes in a committed ledger: none may reach the output (ESC [2J, an OSC title, a C1 CSI, DEL, a bidi override), in any text field or the path
+    evil = ["\x1b[2J", "\x1b]0;pwned\x07", "\x9b2J", "a\x7fb", "\u202eev"]
+    ltext = "\n".join([HEADER] + [row("d", evil[i], evil[(i + 1) % 5], "ag%d" % i + evil[(i + 2) % 5], evil[(i + 3) % 5], 1, 1, 1, 1, 1, 1, 1, "n") for i in range(5)])
+    ok = lambda t: all(c == "\n" or not (ord(c) < 32 or 0x7f <= ord(c) <= 0x9f or c in "\u202e\u2028") for c in t)
+    bt = render(report(ltext), "p\x1b[2Jq\x1b]0;t\x07")
+    assert ok(bt) and "\x1b" not in bt and "pwned" in bt and bt.splitlines()[0].startswith("ledger p [2Jq ]0;t "), repr(bt)
+    here = os.path.abspath(__file__)
+    with tempfile.TemporaryDirectory() as d:
+        ep = os.path.join(d, "l\x1b[2J\x1b]0;pwned\x07.tsv")
+        open(ep, "w").write(ltext)
+        r = subprocess.run([sys.executable, here, ep], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 0 and ok(r.stdout) and "pwned" in r.stdout and "5 agents" in r.stdout, repr(r.stdout)
+        r = subprocess.run([sys.executable, here, ep + "-missing"], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 1 and ok(r.stderr) and "cannot read" in r.stderr, repr(r.stderr)
+    # the CLI: a path argument, the project's ledger, a missing file, a FIFO
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "l.tsv")
+        open(p, "w").write(text)
+        r = subprocess.run([sys.executable, here, p], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 0 and r.stdout == render(rep, p), (r.returncode, r.stdout, r.stderr)
+        os.mkdir(os.path.join(d, DOCS))
+        os.rename(p, os.path.join(d, DOCS, "ledger.tsv"))
+        r = subprocess.run([sys.executable, here], capture_output=True, text=True, timeout=20, env=dict(os.environ, CLAUDE_PROJECT_DIR=d))
+        assert r.returncode == 0 and "4 agents" in r.stdout, (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run([sys.executable, here, os.path.join(d, "nope")], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 1 and r.stdout == "" and "cannot read" in r.stderr
+        os.mkfifo(os.path.join(d, "fifo"))
+        r = subprocess.run([sys.executable, here, os.path.join(d, "fifo")], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 1 and "cannot read" in r.stderr
+    print("ledger-report ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    elif len(sys.argv) <= 2:
+        p = sys.argv[1] if len(sys.argv) == 2 else os.path.join(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd(), DOCS, "ledger.tsv")
+        t = read_text(p)
+        if t is None:
+            sys.exit("ledger-report: cannot read %s" % clean(p))
+        sys.stdout.write(render(report(t), p))
+    else:
+        sys.exit("usage: ledger-report [ledger.tsv] | --test")

@@ -1,0 +1,531 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""gate: run the project's one check command and print a last line the stop hook can trust. Python 3.12+, stdlib only.
+`gate --test` runs on fixtures.
+
+Runs `gate` of .z0-harness/config.json (default "make check") with `sh -c` in the CURRENT WORKING DIRECTORY (a story's worktree, not
+the project folder this script is installed in), streams its output (stdout and stderr merged, not cleaned: it is the project's own program), and exits with its
+exit code (a signal gives 128 + the signal number).
+
+The last line:
+- exit 0: after the command has ended, the script prints `gate ok <sha>`, <sha> being `git rev-parse HEAD` run in that same working
+  directory (the HEAD of the worktree it ran in, not of the main one), read then, or `-` outside a repository. A line the command prints itself comes BEFORE ours; if its output has no final newline, one is added first, so the
+  last line is always ours.
+- any other exit: the last line is `gate failed (exit N)`, so a command that prints `gate ok deadbeef` and then fails ends
+  with a failure line, never an ok line.
+- a bad config (not a JSON object, `gate` not a non-empty string, an unreadable or over-1 MB file) exits 2, prints
+  `gate: refused ...` and runs nothing.
+The config is found WITHOUT the environment (a subagent's Bash has no CLAUDE_PROJECT_DIR): when this script sits at
+<project>/.z0-harness/bin/gate (after realpath), it reads <project>/.z0-harness/config.json, the main project's, whatever the working
+directory; otherwise (not installed, e.g. run from a checkout of the kit) CLAUDE_PROJECT_DIR when set, else the current directory.
+A config.json that is a link, a FIFO or over 1 MB is refused as before.
+Typical use from a story worktree: `cd <worktree> && <main>/.z0-harness/bin/gate`.
+The stop hook must trust a `gate ok <sha>` only as the last line of the tool result of a Bash call that ran THIS script (and whose
+sha is HEAD): an `echo gate ok x` typed by an agent is not a run of this script. Exit 2 also covers any internal error: no ok line then.
+A command that leaves a background process holding its output keeps `gate` waiting for it.
+`gate ok <HEAD>` does NOT say the tree is clean: uncommitted changes are tested but not in the sha. The lead commits before gating.
+If git refuses the directory as dubious ownership (a repository of another user; the user's safe.directory is deliberately not read) the
+sha cannot be known: on exit 0 the last line is then `gate: git refused this repository (dubious ownership ...); no sha, no ok line`
+and the exit code is 3. The same for a layout the push gate does not support (a bare repository, a submodule, --separate-git-dir, a git dir
+with no index file, see pre-push): `gate: layout: ...; no ok line`, exit 3. `gate ok -` appears only outside a repository (or in one with
+no commit that is a normal layout).
+Design limit, plainly: the gate reads findings.md and acks.md from the work tree on disk, so deleting or editing them on purpose defeats it
+(so does a checkout that leaves them missing). It stops the habit of an honest agent; it is not a sandbox. `.git/info/grafts` is not
+covered by GIT_NO_REPLACE_OBJECTS (informational: a graft or a cherry-pick can hide the "contains the tip" check).
+"""
+# --- shared block: identical in gate, merge-check and pre-push (each --test compares it with content/git/pre-push when run from the repo) ---
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+DOCS = "_z0-docs"  # the folder of the process records (one constant; the name of the folder is not a setting)
+
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a story id; fullmatch only; never "." or ".."
+DEFAULTS = {"story_branch": "story/{id}", "default_branch": "main", "gate": "make check"}
+MAX = 1 << 20  # no file read here is larger than 1 MB
+_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")  # C0, DEL, C1 (incl. ESC), line separators, bidi marks
+
+
+def clean(x, n=200):
+    """Text for a terminal or a tool result: control characters become spaces, runs of blanks one, at most n characters."""
+    return " ".join(_CTRL.sub(" ", str(x)).split())[:n]
+
+
+class Dubious(ValueError):
+    pass
+
+
+def git(args, cwd=None):
+    """(exit code, stdout) of a git command that cannot run a program named by the repository: a fresh environment (no caller GIT_*
+    except GIT_DIR and GIT_COMMON_DIR, no user or system config), core.fsmonitor and core.hooksPath switched off. Callers use only
+    rev-parse and `merge-base --is-ancestor` here: never status, diff, add, commit or checkout (filters, textconv and fsmonitor run
+    programs). No call may reach a transport: GIT_NO_LAZY_FETCH stops the fetch of a missing object in a partial clone (that fetch runs
+    core.sshCommand, remote.<name>.uploadpack, a remote helper); GIT_ALLOW_PROTOCOL (a name that is no protocol) refuses every transport that
+    is tried anyway, on old gits too, whatever protocol.<name>.allow the repository sets; protocol.allow=never is a second line. No
+    replace refs: a `git replace` must not change what is-ancestor says.
+    Dubious ownership (a repository of another user, the global safe.directory is not read) raises Dubious, never a silent "no repository"."""
+    env = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": "z0-harness-none"}
+    for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_TEST_ASSUME_DIFFERENT_OWNER"):  # the last one only makes git stricter (tests)
+        if k in os.environ:
+            env[k] = os.environ[k]
+    r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                       "-c", "protocol.allow=never"] + list(args), cwd=cwd, env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if r.returncode == 128 and b"dubious ownership" in r.stderr:
+        raise Dubious("git refused this repository (dubious ownership: add it to your global safe.directory yourself)")
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+class Unsupported(ValueError):
+    pass
+
+
+def main_worktree(cwd=None):
+    """The main worktree of the repository around cwd, when it can be told; else Unsupported (a ValueError).
+    NORMAL = the common git dir (git resolves links) is named `.git`, is not configured as bare, has an index file (a bare clone has none),
+    and its work tree is its parent: `git --git-dir=<it> rev-parse --show-toplevel` run in the parent says the parent (so a repo-local
+    core.worktree that moves the work tree away makes it odd, from the main checkout AND from every linked worktree), and in the main checkout
+    the toplevel git finds is that parent too (--separate-git-dir). Everything else (bare, submodule, --separate-git-dir, a failed probe) is
+    unsupported in v0.1: pre-push refuses, merge-check exits 1, gate prints no ok line. No file or setting names the main worktree by hand.
+    Rule about config, exactly: config ALONE can only move a repository from normal to odd (core.bare=true, core.worktree elsewhere). Config
+    PLUS a forged index file can make a bare layout look normal (`core.bare=false` and `touch .git/index` in a bare clone): two deliberate
+    writes inside .git, the same power as `git push --no-verify` (denied by story 5) or deleting the hook; either one alone is still refused.
+    Also NOT caught, deliberate: a `.git` moved away or linked by hand (a `gitdir:` file or a symlink) with a worktree added and the push
+    made from there. core.worktree is checked in the REPOSITORY's own config only (the user's global config is not read, by design): one set
+    only there, on a `store/.git` layout, is not caught, nor is a push from the git dir's parent."""
+    rc, out = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd)
+    d = out.rstrip("\n")
+    if rc != 0 or not os.path.isabs(d):
+        raise ValueError("not inside a git repository")
+    top = os.path.dirname(d)
+    noindex = False
+    if os.path.basename(d) != ".git":
+        why = "the git dir is not named .git"
+    elif git(["--git-dir=" + d, "rev-parse", "--is-bare-repository"], top)[1].strip() != "false":
+        why = "the repository is configured as bare"
+    elif not os.path.isfile(os.path.join(d, "index")):
+        why, noindex = "no index file", True
+    elif os.path.realpath(git(["--git-dir=" + d, "rev-parse", "--show-toplevel"], top)[1].rstrip("\n")) != os.path.realpath(top):
+        why = "the work tree is not the parent of the git dir (core.worktree?)"
+    elif os.path.realpath(git(["rev-parse", "--absolute-git-dir"], cwd)[1].rstrip("\n")) == os.path.realpath(d):
+        rc, t = git(["rev-parse", "--show-toplevel"], cwd)  # in the main checkout the toplevel git finds must be the parent too
+        why = None if rc == 0 and os.path.realpath(t.rstrip("\n")) == os.path.realpath(top) else "the work tree is not the parent of the git dir"
+    else:
+        why = None  # a linked worktree whose common git dir is that normal .git
+    if why is None:
+        return top
+    if noindex:
+        raise Unsupported("this repository has no index file (a fresh git init before the first git add, or clone --no-checkout), so the push "
+                          "gate cannot check it. Populate the work tree and the index yourself in the main checkout (for example a normal "
+                          "checkout of your branch; this can overwrite files that git ignores, so save local work first), then retry. "
+                          "This gate runs no command for you.")
+    if git(["rev-parse", "--show-superproject-working-tree"], cwd)[1].strip():
+        layout = "a submodule"
+    elif git(["rev-parse", "--is-bare-repository"], cwd)[1].strip() == "true":
+        layout = "a bare repository"
+    elif os.path.realpath(git(["rev-parse", "--absolute-git-dir"], cwd)[1].rstrip("\n")) == os.path.realpath(d):
+        layout = "a repository with a separate git dir (--separate-git-dir)"
+    else:
+        layout = "a linked worktree of a bare repository or of a repository with a separate git dir"
+    raise Unsupported("layout: %s (%s; git dir %s); this layout is not supported by the push gate in v0.1: ask the owner of the repository"
+                      % (layout, why, clean(d)))
+
+
+def read_rel(root, *parts):
+    """Bytes of root/p1/.../pn, or None when a part does not exist. ValueError when a part is a symbolic link, the file is not a
+    regular file (FIFO, device) or is over 1 MB. Opens with O_NOFOLLOW|O_NONBLOCK and checks with fstat, so a cloned repo cannot
+    make us hang (FIFO) or read from elsewhere (a link to /dev/zero or to a file outside)."""
+    fds = []
+    try:
+        fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        try:
+            for p in parts[:-1]:
+                fds.append(os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+            fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise ValueError("cannot read %s (%s)" % (clean("/".join(parts)), e.strerror))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            raise ValueError("%s is not a regular file" % clean("/".join(parts)))
+        chunks, n = [], 0
+        while n <= MAX:
+            b = os.read(fds[-1], MAX + 1 - n)
+            if not b:
+                break
+            chunks.append(b)
+            n += len(b)
+        if n > MAX:
+            raise ValueError("%s is over 1 MB" % clean("/".join(parts)))
+        return b"".join(chunks)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def config(root, key):
+    """Value of `key` in root/.z0-harness/config.json (read like _hook.config: never followed, never blocking, 1 MB at most), or its
+    default when the file or the key is missing. A gate must not guess: a file that is not a JSON object, or a value of the wrong
+    kind, is a ValueError, not a default. story_branch: a string with `{id}` once. default_branch: a string. gate: a non-empty string."""
+    raw = read_rel(root, ".z0-harness", "config.json")
+    data = {}
+    if raw is not None:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("config.json is not a JSON object")
+    v = data[key] if key in data else DEFAULTS[key]
+    if not isinstance(v, str) or not v.strip() or "\x00" in v:
+        raise ValueError("config %s must be a non-empty string" % key)
+    if key == "gate":
+        if len(v) > 4096:
+            raise ValueError("config gate is over 4096 characters")
+    elif len(v) > 200 or _CTRL.search(v) or (key == "story_branch" and v.count("{id}") != 1):
+        raise ValueError("config %s is not a valid %s" % (key, "pattern with {id} once" if key == "story_branch" else "branch name"))
+    return v
+def _num(s):
+    return s.lstrip("0") or "0"  # #03 and #3 are the same finding
+
+
+def _lines(raw):
+    """Lines of a findings or acks file. Not UTF-8 text (UTF-16, binary: a NUL byte) is a ValueError, never zero findings."""
+    try:
+        if b"\x00" in raw:
+            raise UnicodeDecodeError("utf-8", b"", 0, 1, "NUL")
+        return raw.decode("utf-8").lstrip("\ufeff").split("\n")
+    except UnicodeDecodeError:
+        raise ValueError("not UTF-8 text without NUL bytes (UTF-16?): malformed")
+
+
+def parse_findings(raw):
+    """[(N, line)] of the findings in findings.md: a finding starts at column 0 with `#<digits>`. The same N twice (#3 and #03 too) is
+    a ValueError: numbers are never reused, so an old ack of #1 cannot close a new #1."""
+    out = {}
+    for ln in _lines(raw):
+        m = re.match(r"#([0-9]+)", ln)
+        if m:
+            n = _num(m.group(1))
+            if n in out:
+                raise ValueError("duplicate finding #%s: numbers are never reused across rounds" % n)
+            out[n] = ln.rstrip()
+    return list(out.items())
+
+
+def parse_acks(raw):
+    """Set of N acknowledged in acks.md: a whole line `ack #N <sha>` (7 to 40 hex digits) or `ack #N wontfix: <at least 3 words>`."""
+    done = set()
+    for ln in _lines(raw):
+        ln = ln.rstrip()
+        m = re.fullmatch(r"ack #([0-9]+) ([0-9a-fA-F]{7,40})", ln)
+        w = re.fullmatch(r"ack #([0-9]+) wontfix: (.*)", ln)
+        if m or (w and not _CTRL.search(w.group(2)) and len(w.group(2).split()) >= 3):  # printable text, at least 3 words
+            done.add(_num((m or w).group(1)))
+    return done
+
+
+def open_findings(root, sid):
+    """[(N, line)] of the findings of story sid with no valid ack ([] when it has no findings.md). ValueError when a file cannot be read."""
+    raw = read_rel(root, DOCS, "stories", sid, "findings.md")
+    if raw is None:
+        return []
+    acks = read_rel(root, DOCS, "stories", sid, "acks.md")
+    done = parse_acks(acks) if acks is not None else set()
+    return [(n, ln) for n, ln in parse_findings(raw) if n not in done]
+
+
+def list_stories(root):
+    """Ids of the folders under _z0-docs/stories/ of root: names that are valid ids and not plain files. ValueError if _z0-docs or
+    stories is a link or not a directory."""
+    try:
+        fd = os.open(os.path.join(root, DOCS), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise ValueError("cannot read %s (%s)" % (DOCS, e.strerror))
+    try:
+        try:
+            fd2 = os.open("stories", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            raise ValueError("cannot read _z0-docs/stories (%s)" % e.strerror)
+        try:
+            names = sorted(n for n in os.listdir(fd2) if ID.fullmatch(n))
+            return [n for n in names if not stat.S_ISREG(os.stat(n, dir_fd=fd2, follow_symlinks=False).st_mode)]
+        finally:
+            os.close(fd2)
+    finally:
+        os.close(fd)
+# --- end of shared block ---
+
+
+def config_root(cwd):
+    """The project whose .z0-harness/config.json counts: the one this script is installed in, else CLAUDE_PROJECT_DIR, else cwd."""
+    d = os.path.dirname(os.path.realpath(__file__))
+    if os.path.basename(d) == "bin" and os.path.basename(os.path.dirname(d)) == ".z0-harness":
+        return os.path.dirname(os.path.dirname(d))
+    return os.environ.get("CLAUDE_PROJECT_DIR") or cwd
+
+
+def main():
+    cwd = os.getcwd()
+    try:
+        cmd = config(config_root(cwd), "gate")
+    except Exception as e:
+        print("gate: refused, bad configuration (%s: %s)" % (type(e).__name__, clean(e)))
+        return 2
+    try:
+        p = subprocess.Popen(["sh", "-c", cmd], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out, last = sys.stdout.buffer, b"\n"
+        while True:
+            b = os.read(p.stdout.fileno(), 65536)
+            if not b:
+                break
+            out.write(b)
+            out.flush()
+            last = b[-1:]
+        rc = p.wait()
+        rc = rc if rc >= 0 else 128 - rc
+        if last != b"\n":
+            out.write(b"\n")
+        if rc != 0:
+            out.write(("gate failed (exit %d)\n" % rc).encode())
+            out.flush()
+            return rc
+        sha = "-"
+        try:
+            main_worktree(cwd)  # an unsupported layout raises Unsupported; outside a repository it raises a plain ValueError (sha stays `-`)
+            r, o = git(["rev-parse", "HEAD"], cwd)
+            if r == 0:
+                sha = o.strip()  # git prints one hash here; a failure (no commit, no repository) leaves `-`
+        except Unsupported as e:
+            out.write(("gate: %s; no ok line\n" % e).encode())
+            out.flush()
+            return 3
+        except Dubious as e:
+            out.write(("gate: %s; no sha, no ok line\n" % e).encode())
+            out.flush()
+            return 3
+        except Exception:
+            pass
+        out.write(("gate ok %s\n" % sha).encode())
+        out.flush()
+        return 0
+    except Exception as e:
+        try:
+            print("gate: error (%s: %s)" % (type(e).__name__, clean(e)))
+        except Exception:
+            pass
+        return 2
+
+
+def _test():
+    """Fixtures only: temp project directories; the live repo is never read."""
+    import shutil
+    me = os.path.abspath(__file__)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "CLAUDE_PROJECT_DIR"}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
+
+    def gate(proj, cfg=None, e=None, timeout=30, cwd=None, project_env=True, script=None):
+        if cfg is not None:
+            os.makedirs(proj + "/.z0-harness", exist_ok=True)
+            with open(proj + "/.z0-harness/config.json", "w") as f:
+                f.write(cfg if isinstance(cfg, str) else json.dumps(cfg))
+        r = subprocess.run([script or me] if script else [sys.executable, me], cwd=cwd or proj, env=dict(e or env, CLAUDE_PROJECT_DIR=proj) if project_env else (e or env),
+                           universal_newlines=True,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+
+    def last(out):
+        return out.rstrip("\n").split("\n")[-1]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        home = tmp + "/home"  # the user's shared venv of the kit: the scripts re-exec on $HOME/.local/share/z0-harness/venv-3.12/bin/python
+        os.makedirs(home + "/.local/share/z0-harness/venv-3.12/bin")
+        os.symlink(sys.executable, home + "/.local/share/z0-harness/venv-3.12/bin/python")
+        env["HOME"] = home
+        repo, plain = tmp + "/repo", tmp + "/plain"
+        for d in (repo, plain):
+            os.makedirs(d)
+        with open(repo + "/a.txt", "w") as fh:
+            fh.write("a\n")
+        for a in (["init", "-q", "-b", "main"], ["add", "a.txt"], ["commit", "-q", "-m", "x"]):  # a normal layout has an index
+            assert subprocess.run(["git"] + a, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=env, stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        assert re.fullmatch("[0-9a-f]{40,64}", sha)
+        nogit = dict(env, GIT_DIR=tmp + "/nonexistent")  # not a repository, whatever is above the temp dir
+
+        # the command runs in the CURRENT directory and the sha is that directory's HEAD; the config comes from CLAUDE_PROJECT_DIR
+        rc, out, _ = gate(repo, {"gate": "pwd"}, nogit, cwd=plain)
+        assert rc == 0 and out == "%s\ngate ok -\n" % plain, (rc, out)
+        nocommit = tmp + "/nocommit"  # a repository with an index and no commit: `git rev-parse HEAD` fails (and prints `HEAD`), the line says `-`, never `gate ok HEAD`
+        os.makedirs(nocommit)
+        open(nocommit + "/a.txt", "w").write("a\n")
+        for a in (["init", "-q", "-b", "main"], ["add", "a.txt"]):
+            assert subprocess.run(["git"] + a, cwd=nocommit, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0
+        rc, out, _ = gate(nocommit, {"gate": "true"})
+        assert rc == 0 and last(out) == "gate ok -", (rc, out)
+        wt = tmp + "/wt"  # a linked worktree on its own commit: its HEAD is not main's
+        for a in (["worktree", "add", "-q", "-b", "wtb", wt], ):
+            assert subprocess.run(["git"] + a, cwd=repo, env=env, stdout=subprocess.PIPE).returncode == 0
+        assert subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "y"], cwd=wt, env=env, stdout=subprocess.PIPE).returncode == 0
+        wsha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt, env=env, stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        assert wsha != sha and re.fullmatch("[0-9a-f]{40,64}", wsha)
+        rc, out, _ = gate(repo, {"gate": "pwd"}, cwd=wt)  # config of the main project (CLAUDE_PROJECT_DIR=repo), run in the worktree
+        assert rc == 0 and out == "%s\ngate ok %s\n" % (wt, wsha), (rc, out)
+        rc, out, _ = gate(repo, {"gate": "pwd"})  # the same from the main worktree: main's sha
+        assert rc == 0 and out == "%s\ngate ok %s\n" % (repo, sha), (rc, out)
+        os.makedirs(wt + "/.z0-harness", exist_ok=True)  # without CLAUDE_PROJECT_DIR the config is read from the current directory
+        with open(wt + "/.z0-harness/config.json", "w") as f:
+            f.write('{"gate": "echo from-worktree"}')
+        rc, out, _ = gate(repo, None, cwd=wt, project_env=False)
+        assert rc == 0 and out == "from-worktree\ngate ok %s\n" % wsha, (rc, out)
+        # installed at <main>/.z0-harness/bin/gate and called by absolute path from the worktree, CLAUDE_PROJECT_DIR unset: the main config
+        os.makedirs(repo + "/.z0-harness/bin", exist_ok=True)
+        shutil.copy(me, repo + "/.z0-harness/bin/gate")
+        os.chmod(repo + "/.z0-harness/bin/gate", 0o755)
+        inst = repo + "/.z0-harness/bin/gate"
+        rc, out, _ = gate(repo, {"gate": "echo main-config; pwd"}, cwd=wt, project_env=False, script=inst)
+        assert rc == 0 and out == "main-config\n%s\ngate ok %s\n" % (wt, wsha), (rc, out)  # not the worktree's own config, not main's sha
+        os.makedirs(tmp + "/other/.z0-harness")  # the installed location beats CLAUDE_PROJECT_DIR
+        with open(tmp + "/other/.z0-harness/config.json", "w") as f:
+            f.write('{"gate": "echo other-config"}')
+        r = subprocess.run([inst], cwd=wt, env=dict(env, CLAUDE_PROJECT_DIR=tmp + "/other"), universal_newlines=True, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0 and r.stdout == "main-config\n%s\ngate ok %s\n" % (wt, wsha), r.stdout
+        link = tmp + "/link-to-gate"  # reached through a link: the real place counts for the config, the venv is the user's shared one
+        os.symlink(inst, link)
+        rc, out, _ = gate(repo, None, cwd=wt, project_env=False, script=link)
+        assert rc == 0 and out.startswith("main-config\n"), (rc, out)
+        os.unlink(link)
+        # the Python is ONLY the user's shared venv: run from inside ANOTHER repository that has a .z0-harness/.venv python of its own (it writes a marker), nothing of it runs
+        evil = tmp + "/evil"
+        os.makedirs(evil + "/.z0-harness/.venv/bin")
+        with open(evil + "/.z0-harness/.venv/bin/python", "w") as f:
+            f.write("#!/bin/sh\n: > '%s/marker'\n" % tmp)
+        os.chmod(evil + "/.z0-harness/.venv/bin/python", 0o755)
+        subprocess.run(["git", "init", "-q", evil], env=env, stdout=subprocess.PIPE)
+        r = subprocess.run([inst], cwd=evil, env=dict(env, CLAUDE_PROJECT_DIR=evil), universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        assert not os.path.exists(tmp + "/marker"), "the venv of the repository we stand in ran"
+        assert r.returncode == 0 or r.returncode == 3, (r.returncode, r.stderr)  # the installed gate ran on ITS venv (here: no gate configured in evil/)
+        shutil.move(home + "/.local/share/z0-harness/venv-3.12", home + "/gone")  # no shared venv: the tool exits 1 with the one line
+        r = subprocess.run([inst], cwd=wt, env=env, universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        assert r.returncode == 1 and r.stdout == "" and r.stderr == "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update\n", (r.returncode, r.stderr)
+        for bad in ("", "relative/home"):  # an unset or relative HOME is not trusted
+            r = subprocess.run([inst], cwd=wt, env=dict(env, HOME=bad), universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            assert r.returncode == 1 and r.stderr == "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update\n", (bad, r.stderr)
+        shutil.move(home + "/gone", home + "/.local/share/z0-harness/venv-3.12")
+        assert subprocess.run(["git", "worktree", "remove", "--force", wt], cwd=repo, env=env, stdout=subprocess.PIPE).returncode == 0
+        # layouts the push gate does not support (here: a repository with no index file, and a bare one): no ok line, exit 3, the layout named
+        os.makedirs(tmp + "/unborn")
+        assert subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp + "/unborn", env=env, stdout=subprocess.PIPE).returncode == 0
+        rc, out, _ = gate(tmp + "/unborn", {"gate": "true"})
+        NOIDX = "this repository has no index file (a fresh git init before the first git add, or clone --no-checkout), so the push gate cannot check it"
+        assert rc == 3 and NOIDX in last(out) and "This gate runs no command for you." in last(out) and "gate ok" not in out, (rc, out)
+        assert not any(w in last(out) for w in ("read-tree", "reset", "checkout -f", "git commit", "`", "ask the owner"))
+        assert subprocess.run(["git", "clone", "-q", "--no-checkout", repo, tmp + "/nc"], env=env, stdout=subprocess.PIPE).returncode == 0
+        rc, out, _ = gate(tmp + "/nc", {"gate": "true"})  # HEAD resolves: the safe populate command
+        assert rc == 3 and NOIDX in last(out) and "gate ok" not in out, (rc, out)
+        assert subprocess.run(["git", "clone", "-q", "--bare", repo, tmp + "/bare.git"], env=env, stdout=subprocess.PIPE).returncode == 0
+        rc, out, _ = gate(repo, {"gate": "echo hi"}, dict(env, GIT_DIR=tmp + "/bare.git"), cwd=tmp + "/bare.git")
+        assert rc == 3 and "a bare repository" in last(out) and "gate ok" not in out and out.startswith("hi\n"), (rc, out)
+        rc, out, _ = gate(repo, {"gate": "exit 1"}, dict(env, GIT_DIR=tmp + "/bare.git"), cwd=tmp + "/bare.git")
+        assert rc == 1 and last(out) == "gate failed (exit 1)", (rc, out)  # a failing command keeps its own code
+        # exit 0: the output is streamed, then our line, with the real HEAD
+        rc, out, _ = gate(repo, {"gate": "echo building; echo oops >&2; exit 0"})
+        assert rc == 0 and out == "building\noops\ngate ok %s\n" % sha, (rc, out)
+        rc, out, _ = gate(plain, {"gate": "pwd; true"}, nogit)
+        assert rc == 0 and out == "%s\ngate ok -\n" % plain, (rc, out)  # the command ran in the project dir; outside a repo the sha is `-`
+        # exit 1 and others: no ok line, the exit code passes through, our last line says failed
+        for code in (1, 2, 7, 255):
+            rc, out, _ = gate(repo, {"gate": "echo tests; exit %d" % code})
+            assert rc == code and last(out) == "gate failed (exit %d)" % code and "gate ok" not in out, (code, rc, out)
+        rc, out, _ = gate(repo, {"gate": "kill -9 $$"})  # killed by a signal
+        assert rc == 137 and last(out) == "gate failed (exit 137)" and "gate ok" not in out, (rc, out)
+        # the command prints its own `gate ok`: it adds no trust
+        rc, out, _ = gate(repo, {"gate": "echo gate ok deadbeef; exit 1"})
+        assert rc == 1 and last(out) == "gate failed (exit 1)" and out.split("\n")[0] == "gate ok deadbeef", (rc, out)
+        rc, out, _ = gate(repo, {"gate": "echo gate ok deadbeef; exit 0"})
+        assert rc == 0 and last(out) == "gate ok " + sha and sha != "deadbeef", (rc, out)  # ours is the last line, with the real sha
+        rc, out, _ = gate(repo, {"gate": "printf 'gate ok deadbeef'"})  # no final newline: ours must not be glued to it
+        assert rc == 0 and out == "gate ok deadbeef\ngate ok %s\n" % sha, (rc, out)
+        rc, out, _ = gate(repo, {"gate": "printf 'gate ok deadbeef'; exit 3"})
+        assert rc == 3 and out == "gate ok deadbeef\ngate failed (exit 3)\n", (rc, out)
+        rc, out, _ = gate(repo, {"gate": "printf 'x\\ngate ok '; printf '0123'; sleep 0.2; printf 'abc\\n'"})  # chunks of one line
+        assert rc == 0 and last(out) == "gate ok " + sha, (rc, out)
+        # the default command is `make check`
+        os.makedirs(tmp + "/bin")
+        with open(tmp + "/bin/make", "w") as f:
+            f.write("#!/bin/sh\necho make \"$@\"\n")
+        os.chmod(tmp + "/bin/make", 0o755)
+        e2 = dict(env, PATH=tmp + "/bin:" + env.get("PATH", ""))
+        os.unlink(repo + "/.z0-harness/config.json")
+        rc, out, _ = gate(repo, None, e2)
+        assert rc == 0 and out == "make check\ngate ok %s\n" % sha, (rc, out)
+        rc, out, _ = gate(repo, {"story_branch": "s/{id}"}, e2)  # a config without `gate`
+        assert rc == 0 and out.startswith("make check\n"), (rc, out)
+        # a hostile config: nothing is run, exit 2, no ok line
+        mark = tmp + "/ran"
+        run_it = "touch " + mark
+        for cfg in ({"gate": 5}, {"gate": None}, {"gate": ""}, {"gate": "  \n "}, {"gate": ["touch", mark]}, {"gate": {"a": run_it}},
+                    {"gate": True}, {"gate": run_it + "\x00x"}, {"gate": run_it + "#" + "x" * 5000}, [run_it], "[1]", "{not json", "\xff", ""):
+            rc, out, _ = gate(repo, cfg)
+            assert rc == 2 and "gate ok" not in out and "refused" in last(out) and not os.path.exists(mark), (cfg, rc, out)
+        # an unreadable config file is a refusal, never a hang, never a read through a link
+        cj = repo + "/.z0-harness/config.json"
+        os.unlink(cj)
+        os.symlink("/dev/zero", cj)
+        rc, out, _ = gate(repo, None, timeout=10)
+        assert rc == 2 and "gate ok" not in out and not os.path.exists(mark), (rc, out)
+        os.unlink(cj)
+        os.mkfifo(cj)
+        rc, out, _ = gate(repo, None, timeout=10)
+        assert rc == 2 and "gate ok" not in out, (rc, out)
+        os.unlink(cj)
+        with open(tmp + "/elsewhere.json", "w") as f:
+            f.write(json.dumps({"gate": run_it}))
+        os.symlink(tmp + "/elsewhere.json", cj)  # a good config behind a link is not followed
+        rc, out, _ = gate(repo, None, timeout=10)
+        assert rc == 2 and "gate ok" not in out and not os.path.exists(mark), (rc, out)
+        os.unlink(cj)
+        rc, out, _ = gate(repo, {"gate": "true", "pad": "x" * (MAX + 10)})
+        assert rc == 2 and "gate ok" not in out, (rc, out)
+        os.unlink(cj)
+        # a stdin that never ends does not hang the check; a missing project dir is refused by the shell, not trusted
+        rc, out, _ = gate(repo, {"gate": "cat; echo after"}, timeout=10)
+        assert rc == 0 and out.startswith("after\n"), (rc, out)
+        rc, out, _ = gate(repo, {"gate": "cd /nonexistent-dir-z0 2>/dev/null"})
+        assert rc != 0 and "gate ok" not in out, (rc, out)
+        # dubious ownership: the sha cannot be known, so no ok line (exit 3); a failing command keeps its own code; outside a repo `-` is fine
+        dub = dict(env, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")
+        rc, out, _ = gate(repo, {"gate": "echo hi"}, dub)
+        assert rc == 3 and "dubious ownership" in last(out) and "no sha, no ok line" in last(out) and "push" not in last(out) and "gate ok" not in out and out.startswith("hi\n"), (rc, out)
+        rc, out, _ = gate(repo, {"gate": "exit 1"}, dub)
+        assert rc == 1 and last(out) == "gate failed (exit 1)", (rc, out)
+        rc, out, _ = gate(plain, {"gate": "true"}, nogit)
+        assert rc == 0 and out == "gate ok -\n", (rc, out)
+        # the shared block is the same as pre-push's, when run from the repository layout
+        pp = os.path.join(os.path.dirname(me), "..", "git", "pre-push")
+        if os.path.exists(pp):
+            def block(path):
+                t = open(path).read()
+                return t[t.index("# --- shared block"):t.index("# --- end of shared block ---")]
+            assert block(pp) == block(me), "the shared block differs from content/git/pre-push"
+    print("gate self-test passed")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    else:
+        sys.exit(main())

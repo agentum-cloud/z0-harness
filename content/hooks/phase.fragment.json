@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      { "hooks": [{ "type": "command", "command": "\"$HOME/.local/share/z0-harness/venv-3.12/bin/python\" -I -B -X pycache_prefix=/dev/null/z0-harness-none \"${CLAUDE_PROJECT_DIR}/.z0-harness/hooks/phase.py\"" }] }
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+[
+  {
+    "id": "claude-code",
+    "name": "Claude Code",
+    "skills_dir": ".claude/skills",
+    "agents_dir": ".claude/agents",
+    "hooks": "enforced",
+    "source": "https://code.claude.com/docs/en/skills ; https://code.claude.com/docs/en/sub-agents ; hooks: https://code.claude.com/docs/en/hooks",
+    "checked": "2026-12-02",
+    "note": "everything on: hooks, agents, skills, ledger"
+  },
+  {
+    "id": "codex",
+    "name": "Codex CLI",
+    "skills_dir": ".agents/skills",
+    "agents_dir": ".codex/agents",
+    "hooks": "none",
+    "source": "https://learn.chatgpt.com/docs/build-skills (developers.openai.com/codex/skills redirects there) ; hooks: https://learn.chatgpt.com/docs/hooks (a guardrail, not a complete enforcement boundary)",
+    "checked": "2026-12-02",
+    "note": "skills folder .agents/skills verified; .codex/agents not verified (the skills page does not mention it), and agents are not installed in v0.1; hooks exist (.codex/hooks.json) but are not wired: their input is not what our guards read"
+  },
+  {
+    "id": "cursor",
+    "name": "Cursor",
+    "skills_dir": null,
+    "agents_dir": ".cursor/agents",
+    "hooks": "none",
+    "source": "https://cursor.com/docs/skills ; hooks: https://cursor.com/docs/hooks (both redirect to another host, which was not followed: not verified)",
+    "checked": "2026-12-02",
+    "note": "not verified: the official pages redirect to another host; a search excerpt says it reads .claude/skills, so no second copy is laid; install claude-code to give it the skills"
+  },
+  {
+    "id": "gemini",
+    "name": "Gemini CLI",
+    "skills_dir": ".agents/skills",
+    "agents_dir": ".gemini/agents",
+    "hooks": "none",
+    "source": "https://geminicli.com/docs/cli/skills/ ; subagents: https://geminicli.com/docs/core/subagents/ ; hooks: https://geminicli.com/docs/hooks",
+    "checked": "2026-12-02",
+    "note": ".gemini/skills and the alias .agents/skills verified (.agents wins on a name clash); .gemini/agents verified but not installed in v0.1; hooks: BeforeTool can block, no subagent-stop event (AfterAgent only)"
+  },
+  {
+    "id": "copilot",
+    "name": "GitHub Copilot",
+    "skills_dir": ".agents/skills",
+    "agents_dir": ".github/agents",
+    "hooks": "none",
+    "source": "https://docs.github.com/en/copilot/concepts/agents/about-agent-skills ; agents: https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/create-custom-agents ; hooks: https://docs.github.com/en/copilot/reference/hooks-configuration",
+    "checked": "2026-12-02",
+    "note": "skills read from .github/skills, .claude/skills and .agents/skills (verified); agents .github/agents/*.agent.md verified, not installed in v0.1; hooks .github/hooks/*.json with preToolUse deny and subagentStop exist, not wired"
+  }
+]

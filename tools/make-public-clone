@@ -1,0 +1,287 @@
+#!/bin/sh
+# make-public-clone <dest> [<repo>] | --scan <dir-or-repo> | --test
+# Product-repo tool (never installed). Makes the public repository of <repo> (default: the repo this script is in) in the NEW folder <dest>: ONE root commit, made from the tree
+# of <repo>'s branch main ($BRANCH) with `git archive`; no history, no remote, no tag, no other ref. The private words are NOT in this repository: the file named by the env
+# variable Z0_PRIVATE_WORDS (one word or regex per line, case-insensitive, `#` comments) is required; unset, unreadable or empty: exit 2, never "clean".
+# Steps: export the tree to a temp folder; scan it (every file, binary too, every file name, every symlink target, the planned commit message and author) with the word list and the
+# generic checks; only when clean create <dest>, commit (author and committer `z0-harness contributors <contributors@z0-harness.invalid>`, now, +0000, message `z0-harness <version>`),
+# check that the new tree equals main's tree and scan the committed repo again (every object, every path, the message). Exit 0 and `public clone clean: 1 commit`; exit 1 and the
+# hits; exit 2 when anything could not run (every step checks its own status: a tool that fails never gives "clean"). On any exit but 0 <dest> is removed again.
+# Generic checks, no word list needed: a mail address not on the allow list (MAIL_OK), a home path of a user (HOME_RE) not in HOME_OK, a Claude session text, and any path with
+# `handoff` in it other than KEEP (case-insensitive). It never touches <repo>, never pushes. Matched private words are never printed; paths and mail addresses are.
+# `--scan <dir-or-repo>`: only the scan (a repo is scanned in every commit and object). `--test`: fixtures, with made-up words.
+set -eu
+umask 022
+self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+B=${BRANCH:-main}
+KEEP=content/templates/HANDOFF.md  # the one path with `handoff` in it that may stay: a template the kit installs
+# the regexes spell one letter in brackets so that this file does not match its own checks
+MAIL='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+MAIL_OK='(@z0-harness\.invalid|@[a-z0-9.-]*\.invalid|@([a-z0-9-]+\.)*example\.(com|org)|(^|:)noreply@anthropic\.com)$'
+# a home path (any case; macOS paths ignore case) with the rest of the path after it, a Windows one too; HOME_OK is anchored at the END of the whole path
+HOME_RE='(/[U]sers|/[h]ome)/[^/[:space:]"'"'"'<>]+(/[^[:space:]"'"'"'<>]*)?|[A-Za-z]:\\[U]sers\\[^\\[:space:]"'"'"'<>]+'
+HOME_OK='/[h]ome/\.gitconfig$'  # the documentation placeholders really used (a test string in content/git/pre-push)
+SESSION='[C]laude-[S]ession|[c]laude\.ai/(code|chat)'
+
+w=""; created=""; ok=0
+trap 'rm -rf "$w"; [ -z "$created" ] || [ "$ok" = 1 ] || rm -rf "$created"' EXIT
+fail() { echo "make-public-clone: $1" >&2; exit 2; }
+scanfail() { fail "scan FAILED ($1): nothing is verified"; }
+
+# g <out> <dir> <grep args...>: grep in <dir> into <out>; exit status 0 (hits) and 1 (none) are fine, anything else stops everything
+g() { go=$1; gd=$2; shift 2; gr=0; (cd "$gd" && grep "$@") >"$go" || gr=$?; [ "$gr" -le 1 ] || scanfail "grep exit $gr"; }
+addhits() { [ ! -s "$2" ] || { sed "s/^/$1: /" "$2" >>"$w/hits" || scanfail "sed"; }; }
+
+prep_words() {
+  [ -n "${Z0_PRIVATE_WORDS:-}" ] || fail "Z0_PRIVATE_WORDS is not set: it names the file with the private words (one per line); without it nothing can be verified"
+  [ -f "$Z0_PRIVATE_WORDS" ] && [ -r "$Z0_PRIVATE_WORDS" ] || fail "Z0_PRIVATE_WORDS is not a readable file"
+  # CRs and a leading UTF-8 BOM are removed (an editor's CRLF or BOM must not disable the first word); any other byte outside printable ASCII, space, tab, newline refuses the list
+  # (a look-alike or zero-width character would make a word match nothing); blank lines and `#` lines are not patterns
+  LC_ALL=C tr -d '\r' <"$Z0_PRIVATE_WORDS" >"$w/p0" || fail "cannot read the word list"
+  bom=$(printf '\357\273\277'); LC_ALL=C sed "1s/^$bom//" "$w/p0" >"$w/p0b" || fail "cannot read the word list"
+  LC_ALL=C tr -d ' -~\t\n' <"$w/p0b" >"$w/bad" || fail "cannot read the word list"
+  [ ! -s "$w/bad" ] || fail "the word list holds a byte that is not printable ASCII (a BOM inside, a look-alike or zero-width character): refused"
+  sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$w/p0b" >"$w/p1" || fail "cannot read the word list"
+  pr=0; grep -vE '^(#|$)' "$w/p1" >"$w/pat" || pr=$?; [ "$pr" -le 1 ] || fail "cannot read the word list"
+  [ -s "$w/pat" ] || fail "the word list is empty: nothing can be verified"
+  pr=0; grep -E -f "$w/pat" /dev/null || pr=$?; [ "$pr" -le 1 ] || fail "the word list holds a bad regex"
+  # a pattern that matches the empty string (`x*`, `a|`, `()`) would hit every line and hide the real hits: refused. Backreferences (\1..\9) can run for ever: refused.
+  pr=0; printf '\n' | grep -qE -f "$w/pat" || pr=$?; [ "$pr" = 1 ] || fail "the word list holds a pattern that matches the empty string: refused"
+  pr=0; grep -qE '\\[1-9]' "$w/pat" || pr=$?; [ "$pr" = 1 ] || fail "the word list holds a backreference (\\1 .. \\9): refused"
+}
+
+# scan_in <label> <dir> <r|f> <arg>: the word list and the generic checks over a folder (r, arg `.`) or over one file (f, arg: its name in <dir>)
+scan_in() {
+  if [ "$3" = r ]; then lf=-rlaiE; of=-raoE; oi=-raoiE; else lf=-laiE; of=-aoE; oi=-aoiE; fi
+  g "$w/o" "$2" "$lf" -f "$w/pat" "$4"; addhits "$1: holds a private word" "$w/o"
+  g "$w/o" "$2" "$lf" -e "$SESSION" "$4"; addhits "$1: holds a session text" "$w/o"
+  g "$w/o" "$2" "$of" -e "$MAIL" "$4"; g "$w/o2" "$w" -viE -e "$MAIL_OK" "$w/o"; addhits "$1: mail address" "$w/o2"
+  g "$w/o" "$2" "$oi" -e "$HOME_RE" "$4"; g "$w/o2" "$w" -viE -e "$HOME_OK" "$w/o"; addhits "$1: home path" "$w/o2"
+}
+# scan_paths <label> <file>: the same over a list of paths, plus the handoff rule
+scan_paths() {
+  scan_in "$1" "$w" f "$2"
+  g "$w/o" "$w" -iaE handoff "$2"; g "$w/o2" "$w" -vxF -e "$KEEP" "$w/o"; addhits "$1: a handoff path" "$w/o2"
+}
+
+scan_tree() {  # scan_tree <tree>
+  scan_in "file" "$1" r .
+  (cd "$1" && find . -print) >"$w/names0" || scanfail "find"
+  sed 's|^\./||' "$w/names0" >"$w/names" || scanfail "sed"
+  scan_paths "file name" "$w/names"
+  (cd "$1" && find . -type l -exec readlink {} \;) >"$w/links" || scanfail "find"
+  scan_in "symlink target" "$w" f "$w/links"
+}
+
+scan_repo() {  # scan_repo <repo>: every commit message and identity, every path of every commit, every object
+  git -C "$1" rev-list --all >"$w/revs" || scanfail "git rev-list"
+  [ -s "$w/revs" ] || scanfail "no commits"
+  git -C "$1" for-each-ref --format='%(refname)' >"$w/refs" || scanfail "git for-each-ref"
+  [ "$(cat "$w/refs")" = "refs/heads/main" ] || echo "refs: not exactly refs/heads/main" >>"$w/hits"
+  git -C "$1" remote >"$w/remotes" || scanfail "git remote"
+  [ ! -s "$w/remotes" ] || echo "remote: the repository has one" >>"$w/hits"
+  git -C "$1" for-each-ref --format='%(refname) %(taggername) %(taggeremail) %(contents)' >"$w/refs2" || scanfail "git for-each-ref"
+  scan_in "ref or tag text" "$w" f "$w/refs2"
+  git -C "$1" log --all --format='%H %an <%ae> %cn <%ce>%n%B' >"$w/msg" || scanfail "git log"
+  scan_in "commit message or identity" "$w" f "$w/msg"
+  : >"$w/rnames"
+  while read -r c; do git -C "$1" ls-tree -r --name-only "$c" >>"$w/rnames" || scanfail "git ls-tree"; done <"$w/revs"
+  scan_paths "path" "$w/rnames"
+  git -C "$1" cat-file --batch-all-objects --batch-check >"$w/objs" || scanfail "git cat-file --batch-check"
+  sed 's/ .*//' "$w/objs" >"$w/oids" || scanfail "sed"
+  [ -s "$w/oids" ] || scanfail "no objects"
+  git -C "$1" cat-file --batch <"$w/oids" >"$w/raw" || scanfail "git cat-file --batch"
+  scan_in "an object of the repository" "$w" f raw
+}
+
+report() {  # print the hits and return 1 when there are some
+  [ -s "$w/hits" ] || return 0
+  head -n 100 "$w/hits" | LC_ALL=C tr -d '\000-\010\013-\037\177'
+  echo "public clone NOT clean: $(wc -l <"$w/hits" | tr -d ' ') hit lines (first 100 shown)"
+  return 1
+}
+
+make() {  # make <dest> <repo>
+  dest=$1; repo=$2
+  case $dest in -*) fail "the destination must not start with -" ;; esac
+  case $repo in -*) fail "the repo argument must not start with -" ;; esac
+  [ -d "$repo" ] || fail "not a folder: $repo"
+  top=$(git -C "$repo" rev-parse --show-toplevel) || fail "not a git repository: $repo"
+  top=$(cd "$top" && pwd -P) || fail "cannot resolve $repo"
+  [ ! -e "$dest" ] && [ ! -L "$dest" ] || fail "$dest exists (a file, a folder or a link): nothing is overwritten"
+  base=$(basename "$dest"); par=$(dirname "$dest")
+  case $base in ""|.|..) fail "bad destination name" ;; esac
+  par=$(cd "$par" 2>/dev/null && pwd -P) || fail "the parent folder of the destination does not exist"
+  dest=$par/$base
+  case "$dest/" in "$top"/*) fail "the destination is inside the source repository" ;; esac
+  case "$top/" in "$dest"/*) fail "the destination contains the source repository" ;; esac
+  git -C "$repo" rev-parse --verify -q "refs/heads/$B^{tree}" >"$w/srctree" || fail "no branch $B in $repo"
+  git -C "$repo" archive --format=tar -o "$w/src.tar" "refs/heads/$B" || fail "git archive failed"
+  mkdir "$w/tree" && tar -xf "$w/src.tar" -C "$w/tree" || fail "cannot export the tree"
+  [ -f "$w/tree/package.json" ] || fail "no package.json in the tree"
+  sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$w/tree/package.json" >"$w/ver" || fail "sed failed"
+  ver=$(head -n 1 "$w/ver")
+  case $ver in *[!0-9.]*|""|.*|*.|*..*) fail "package.json has no x.y.z version" ;; [0-9]*.[0-9]*.[0-9]*) ;; *) fail "package.json has no x.y.z version" ;; esac
+  name="z0-harness contributors"; mail="contributors@z0-harness.invalid"; msg="z0-harness $ver"
+  scan_tree "$w/tree"
+  printf '%s <%s>\n%s\n' "$name" "$mail" "$msg" >"$w/planned"
+  scan_in "planned commit message and author" "$w" f "$w/planned"
+  report || return 1
+  mkdir "$dest" || fail "cannot create $dest"; created=$dest
+  tar -xf "$w/src.tar" -C "$dest" || fail "cannot export the tree to $dest"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+  now=$(date -u +%s) || fail "date failed"
+  export GIT_AUTHOR_NAME=$name GIT_AUTHOR_EMAIL=$mail GIT_COMMITTER_NAME=$name GIT_COMMITTER_EMAIL=$mail GIT_AUTHOR_DATE="$now +0000" GIT_COMMITTER_DATE="$now +0000"
+  git init -q -b main "$dest" || fail "git init failed"
+  git -C "$dest" add -A -f || fail "git add failed"
+  git -C "$dest" commit -q --no-verify --no-gpg-sign -m "$msg" || fail "git commit failed"
+  git -C "$dest" rev-parse "HEAD^{tree}" >"$w/newtree" || fail "git rev-parse failed"
+  cmp -s "$w/srctree" "$w/newtree" || fail "the new tree differs from the tree of $B (an export attribute, or a file the export could not keep): nothing is verified"
+  : >"$w/hits"
+  scan_repo "$dest"
+  n=$(git -C "$dest" rev-list --all --count) || scanfail "git rev-list"
+  [ "$n" = 1 ] || echo "history: $n commits, not 1" >>"$w/hits"
+  report || return 1
+  ok=1
+  echo "public clone clean: 1 commit"
+}
+
+if [ "${1:-}" = "--test" ]; then
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@x.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@x.invalid GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  fail_t() { echo "make-public-clone --test: $1" >&2; [ ! -f "$t/out" ] || cat "$t/out" >&2; exit 1; }
+  printf '# made-up words, never real ones\n\nzorblax\n  quuxnet[0-9]+  \n' >"$t/words"
+  export Z0_PRIVATE_WORDS=$t/words
+  n=0
+  mk() {  # mk <name> [<file> <content>...]: a source repo with branch main (a version, a template, allowed mails and path), another branch and a tag
+    s=$t/$1; shift; git init -q -b main "$s"; cd "$s"
+    printf '{\n  "version": "0.1.0"\n}\n' >package.json; echo hello >a.txt; mkdir -p content/templates; echo tpl >content/templates/HANDOFF.md
+    echo "ci@z0-harness.invalid noreply@anthropic.com a@example.com b@example.org see /home/.gitconfig and \$HOME/.cache" >ok.txt
+    while [ $# -ge 2 ]; do mkdir -p "$(dirname "$1")"; printf '%b' "$2" >"$1"; shift 2; done
+    git add -A; git commit -q -m "history is not copied"
+    git branch dev; git tag -a v1 -m "tag"; cd "$t"
+  }
+  leaks() {  # leaks <name> <label-regex> <file> <content>: the run must exit 1, list the label, say not clean, leave no dest
+    mk "$1" "$3" "$4"; n=$((n+1))
+    rc=0; "$self" "$t/d$n" "$t/$1" >"$t/out" 2>&1 || rc=$?
+    [ "$rc" = 1 ] || fail_t "$1: a leak gave exit $rc"
+    [ ! -e "$t/d$n" ] || fail_t "$1: the destination was left"
+    grep -q "$2" "$t/out" && grep -q 'NOT clean' "$t/out" && ! grep -q 'public clone clean' "$t/out" || fail_t "$1: not listed or said clean"
+  }
+  leaks content 'holds a private word' a.txt "x ZORBLAX y\n"
+  leaks regexword 'holds a private word' a.txt "QuuxNet77\n"
+  leaks binary 'blob.bin' blob.bin 'x\000zorblax\000y'
+  leaks name 'file name: holds a private word' sub/zorblax-notes.txt "clean\n"
+  leaks dirname 'file name: holds a private word' quuxnet3/f.txt "clean\n"
+  leaks mail 'mail address' a.txt "reach me: bob.private@""icloud.com\n"
+  leaks mailbin 'mail address' m.bin "x\\000bob@""icloud.com\\000"
+  leaks homeU 'home path' a.txt "at /Us""ers/bob/x\n"
+  leaks homeh 'home path' a.txt "at /ho""me/bob/x\n"
+  leaks homecase 'home path' a.txt "at /US""ERS/bob/x and /us""ers/bob\n"
+  leaks homewin 'home path' a.txt "at C:\\\\Us""ers\\\\bob\\\\x\n"
+  leaks homedots 'home path' a.txt "at /ho""me/.gitconfig/../bob/secret\n"
+  leaks homeplaceholder2 'home path' a.txt "at /ho""me/.gitconfig.\n"
+  leaks sessionurl 'session text' a.txt "https://claude.""ai/code/session_x\n"
+  leaks session 'session text' a.txt "Claude-""Session: x\n"
+  leaks handoff1 'a handoff path' HANDOFF.md "x\n"
+  leaks handoff2 'a handoff path' sub/Handoff-2.MD "x\n"
+  leaks handoff3 'a handoff path' x/content/templates/HANDOFF.md "x\n"
+  leaks handoff4 'a handoff path' docs/handoff.txt "x\n"
+  mk link; ln -s "/Us""ers/bob/x" "$t/link/l"; git -C "$t/link" add -A; git -C "$t/link" commit -q -m l  # a symlink target is a path too
+  "$self" "$t/dl" "$t/link" >"$t/out" 2>&1 && fail_t "a home path in a link target passed"; grep -q 'symlink target' "$t/out" || fail_t "link not listed"
+  mk msgleak; printf '{\n  "version": "9.9.9"\n}\n' >"$t/msgleak/package.json"; git -C "$t/msgleak" commit -qam v  # the planned message `z0-harness 9.9.9` holds a word
+  printf 'z0-harness 9\\.9\\.9\n' >"$t/words2"
+  Z0_PRIVATE_WORDS=$t/words2 "$self" "$t/dm" "$t/msgleak" >"$t/out" 2>&1 && fail_t "a private commit message passed"
+  grep -q 'planned commit message and author: holds a private word' "$t/out" && [ ! -e "$t/dm" ] || fail_t "the commit message hit is not listed"
+  # the clean fixture: one commit, neutral identity, +0000, the template kept, no other ref, no remote, the same tree, the source untouched; a destination with spaces
+  mk clean; s=$t/clean; before=$(git -C "$s" for-each-ref --format='%(refname) %(objectname)'; git -C "$s" status --porcelain; git -C "$s" rev-parse HEAD)
+  d="$t/out dir with spaces"
+  "$self" "$d" "$s" >"$t/out" 2>"$t/err" || { cat "$t/err" >&2; fail_t "the clean fixture failed: $(cat "$t/out")"; }
+  [ "$(cat "$t/out")" = "public clone clean: 1 commit" ] || fail_t "unexpected output"
+  [ "$(git -C "$d" log --all --format='%an <%ae> %cn <%ce> %s')" = "z0-harness contributors <contributors@z0-harness.invalid> z0-harness contributors <contributors@z0-harness.invalid> z0-harness 0.1.0" ] || fail_t "wrong identity or message"
+  ! git -C "$d" log --format='%ad%n%cd' --date=iso | grep -qv '+0000$' || fail_t "a date is not +0000"
+  [ "$(git -C "$d" for-each-ref --format='%(refname)')" = "refs/heads/main" ] && [ -z "$(git -C "$d" remote)" ] || fail_t "a ref, a tag or a remote is left"
+  [ "$(git -C "$d" ls-tree -r --name-only main | grep -ci handoff)" = 1 ] && [ -f "$d/content/templates/HANDOFF.md" ] || fail_t "the template is not the only handoff path"
+  [ "$(git -C "$d" rev-parse 'main^{tree}')" = "$(git -C "$s" rev-parse 'main^{tree}')" ] || fail_t "the tree differs"
+  [ "$before" = "$(git -C "$s" for-each-ref --format='%(refname) %(objectname)'; git -C "$s" status --porcelain; git -C "$s" rev-parse HEAD)" ] || fail_t "the source changed"
+  "$self" --scan "$d" >"$t/out" 2>&1 || fail_t "--scan of the clean clone failed"
+  "$self" --scan "$s" >"$t/out" 2>&1 && fail_t "--scan of the source repo (a tag, another branch) passed"
+  (cd "$t" && "$self" rel-dest "$s" >"$t/out" 2>&1 && [ -d rel-dest/.git ]) || fail_t "a relative destination failed"
+  for sh in dash bash /bin/sh; do command -v "$sh" >/dev/null 2>&1 || continue
+    "$sh" "$self" "$t/d-$(basename "$sh")" "$s" >"$t/out" 2>&1 && [ "$(cat "$t/out")" = "public clone clean: 1 commit" ] || fail_t "does not run under $sh"
+  done
+  # word-list files: a BOM or CRLF must not disable a word; look-alikes, empty-matching patterns and backreferences are refused (exit 2), never clean
+  mk wleak a.txt "ZORBLAX\n"; lk=$t/wleak; s=$t/clean; n=0
+  wl() {  # wl <expected exit> <source> <printf format of the list>
+    n=$((n+1)); printf "$3" >"$t/wl$n"
+    rc=0; Z0_PRIVATE_WORDS=$t/wl$n "$self" "$t/dwl$n" "$2" >"$t/out" 2>&1 || rc=$?
+    [ "$rc" = "$1" ] || fail_t "word list $n ($3): exit $rc, expected $1"
+    if [ "$rc" = 0 ]; then [ "$(cat "$t/out")" = "public clone clean: 1 commit" ] || fail_t "word list $n: not clean"
+    else ! grep -q 'public clone clean' "$t/out" && [ ! -e "$t/dwl$n" ] || fail_t "word list $n: said clean or left a destination"; fi
+  }
+  wl 1 "$lk" '\357\273\277zorblax\n'              # a BOM before the first word: the word still counts
+  wl 1 "$lk" '\357\273\277zorblax\r\nquuxnet[0-9]+\r\n'  # BOM and CRLF
+  wl 1 "$lk" 'zorblax\r\n'                          # CRLF
+  wl 1 "$lk" '\t  zorblax \t\n'                      # trimmed
+  wl 0 "$t/clean" '\357\273\277zorblax\r\n'               # the same list on a clean tree is clean
+  wl 2 "$lk" 'ok\n\357\273\277zorblax\n'             # a BOM inside the list
+  wl 2 "$lk" 'caf\303\251\n'                         # non-ASCII
+  wl 2 "$lk" 'zor\342\200\213blax\n'                 # a zero-width space inside a word
+  wl 2 "$lk" 'zorblax\n\302\240\n'                   # a no-break space
+  wl 2 "$lk" 'zorblax\nx*\n'                         # matches the empty string
+  wl 2 "$lk" 'zorblax\n|\n'
+  wl 2 "$lk" 'zorblax\n()\n'
+  wl 2 "$lk" 'zorblax\nab|\n'
+  wl 2 "$lk" '(a*)\\1x\n'                             # a backreference
+  wl 2 "$lk" 'zorblax\n(a)\\1\n'
+  wl 2 "$lk" '   \n\t\n'                              # nothing but blanks
+  wl 2 "$lk" '\357\273\277\n'                         # a BOM alone
+  # refused destinations and arguments: exit 2, nothing written, the source untouched
+  mkdir "$t/exists"; : >"$t/afile"; ln -s "$t/nowhere" "$t/dangling"; ln -s "$t/exists" "$t/linkdir"
+  for bad in "-x" "--" "$t/exists" "$t/afile" "$t/dangling" "$t/linkdir" "$s/inside" "$s" "$t/nope/deeper" "$t"; do
+    rc=0; "$self" "$bad" "$s" >"$t/out" 2>&1 || rc=$?
+    [ "$rc" = 2 ] && ! grep -q 'public clone clean' "$t/out" || fail_t "destination $bad: exit $rc"
+  done
+  [ ! -e "$s/inside" ] && [ -z "$(git -C "$s" status --porcelain)" ] || fail_t "a refused destination left a trace in the source"
+  rc=0; "$self" "$t/dd" "-x" >"$t/out" 2>&1 || rc=$?; [ "$rc" = 2 ] || fail_t "a repo argument starting with - was not refused"
+  # no word list, or an unreadable, empty, comment-only or bad-regex one: exit 2, never clean
+  printf '# only\n\n' >"$t/w-empty"; printf 'ok\n(unclosed\n' >"$t/w-bad"; : >"$t/w-zero"
+  for wv in unset "" "$t/nowhere" "$t/w-empty" "$t/w-zero" "$t/w-bad" "$t"; do
+    rc=0; if [ "$wv" = unset ]; then env -u Z0_PRIVATE_WORDS "$self" "$t/dw" "$s" >"$t/out" 2>&1 || rc=$?; else Z0_PRIVATE_WORDS=$wv "$self" "$t/dw" "$s" >"$t/out" 2>&1 || rc=$?; fi
+    [ "$rc" = 2 ] && ! grep -q 'public clone clean' "$t/out" && [ ! -e "$t/dw" ] || fail_t "word list '$wv': exit $rc"
+  done
+  rc=0; env -u Z0_PRIVATE_WORDS "$self" --scan "$s" >"$t/out" 2>&1 || rc=$?; [ "$rc" = 2 ] || fail_t "--scan without a word list: exit $rc"
+  # a tool that fails (a fake one first on PATH) never gives "clean" and leaves no destination
+  mkdir "$t/shim"; tools="git tar find grep sed mktemp date head cmp tr"
+  for tool in $tools; do
+    real=$(command -v "$tool") || fail_t "no $tool"
+    printf '#!/bin/sh\n[ "${FAKE_TOOL:-}" != %s ] || exit 3\nfor a in "$@"; do [ "$a" != "${FAKE_ARG:-}" ] || exit 3; done\nexec %s "$@"\n' "$tool" "$real" >"$t/shim/$tool"; chmod +x "$t/shim/$tool"
+  done
+  PATH="$t/shim:$PATH" "$self" "$t/dok" "$s" >"$t/out" 2>&1 || fail_t "the shims alone broke the run"; rm -rf "$t/dok"
+  for tool in $tools; do
+    rc=0; PATH="$t/shim:$PATH" FAKE_TOOL=$tool "$self" "$t/df" "$s" >"$t/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && ! grep -q 'public clone clean' "$t/out" && [ ! -e "$t/df" ] || fail_t "tool $tool failing: exit $rc"
+  done
+  for arg in rev-parse archive init add commit rev-list for-each-ref remote log ls-tree cat-file --batch-all-objects --batch-check --batch; do  # one git step failing
+    rc=0; PATH="$t/shim:$PATH" FAKE_ARG=$arg "$self" "$t/df" "$s" >"$t/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && ! grep -q 'public clone clean' "$t/out" && [ ! -e "$t/df" ] || fail_t "git $arg failing: exit $rc"
+  done
+  PATH="$t/shim:$PATH" FAKE_TOOL=grep "$self" --scan "$d" >"$t/out" 2>&1 && fail_t "--scan with a failing grep passed"
+  PATH="$t/shim:$PATH" FAKE_TOOL=git "$self" --scan "$d" >"$t/out" 2>&1 && fail_t "--scan with a failing git passed"
+  echo "make-public-clone --test ok"; exit 0
+fi
+
+w=$(mktemp -d) || { echo "make-public-clone: mktemp failed" >&2; exit 2; }
+: >"$w/hits"
+if [ "${1:-}" = "--scan" ]; then
+  [ $# -eq 2 ] || { echo "usage: make-public-clone --scan <dir-or-repo>" >&2; exit 2; }
+  prep_words
+  [ -d "$2" ] || fail "not a folder: $2"
+  if [ -e "$2/.git" ]; then scan_repo "$2"; else scan_tree "$2"; fi
+  report || exit 1
+  echo "scan: nothing found"; exit 0
+fi
+[ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: make-public-clone <dest> [<repo>]" >&2; exit 2; }
+prep_words
+repo=${2:-$(cd "$(dirname "$0")/.." && pwd)}
+make "$1" "$repo"

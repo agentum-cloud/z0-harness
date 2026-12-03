@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 16,
+  "location": "refused_without_grant",
+  "explanation": "The capability `cap` is a free argument of `run`. `Cmd.requires` is defined and never used, so a grant for any capability lets any command run, and the theorem says nothing about the capability the command needs. The law is true and proved and does not say what its docstring says.",
+  "split": "heldout",
+  "difficulty": 2
+}

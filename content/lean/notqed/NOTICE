@@ -1,0 +1,79 @@
+NotQED contains text derived from the open-source projects below. The upstream license texts are in licenses/<name>/.
+The files listed under each project are modified by NotQED: they are rewritten, condensed and in places corrected,
+not copies. No upstream file is copied into the repository except the license files; short phrases and rules from the
+upstream texts survive in the rewritten ones. Files not listed are NotQED's own.
+
+Each derived file also carries a "Provenance" paragraph at its end naming its sources and saying it was modified.
+
+------------------------------------------------------------------------------------------------------------------
+1. lean4-skills
+   Repo:      https://github.com/cameronfreer/lean4-skills
+   License:   MIT (licenses/lean4-skills/LICENSE)
+   Copyright: Copyright (c) 2025 Lean 4 Theorem Proving Skill Contributors
+   Read at:   3f913c66251b8712bb58e6ce83a453fa96e3f94f  (main, 2026-11-12)
+
+   skills/notqed-formalize/SKILL.md
+     from plugins/lean4/commands/formalize.md and plugins/lean4/skills/lean4/SKILL.md
+     Modified by NotQED: rewritten as a NotQED skill. Removed the plugin argument parser, run store, output flags and
+     commit options. Added the verbatim-sentence convention, the model-first step, the satisfiability example and the
+     negative control. Statement changes are decided by the user.
+
+   skills/notqed-prove/SKILL.md
+     from plugins/lean4/commands/prove.md and plugins/lean4/skills/lean4/SKILL.md (rules on preserving statements)
+     Modified by NotQED: rewritten and shortened. Removed deep mode, commits, checkpoints and the run store. Made the
+     header rule absolute. Replaced "if it compiles with no sorries and standard axioms only, the proof is sound" with
+     "valid, not yet audited".
+
+   skills/notqed-checkpoint/SKILL.md
+     from plugins/lean4/commands/checkpoint.md
+     Modified by NotQED: made read-only. Removed the git staging and commit steps, the mathlib root-file gate, and the
+     in-place `#print axioms` scan. Added NotQED's check-axioms and check-kernel.
+
+   skills/notqed-mathlib-style/SKILL.md
+     from plugins/lean4/skills/lean4/references/mathlib-style.md
+     Modified by NotQED: condensed and reworded, examples removed, merged with the leanprover/skills material below.
+
+------------------------------------------------------------------------------------------------------------------
+2. leanprover/skills (the `lean` plugin)
+   Repo:      https://github.com/leanprover/skills
+   License:   Apache-2.0 (licenses/leanprover-skills/LICENSE). The upstream has no NOTICE file. Its plugin.json names
+              "Lean FRO, LLC" as author; the license text carries no copyright line of its own.
+   Read at:   7d3da0282e7b724b07620e45cf212f2e05e19334  (main, last commit 2026-02-25)
+
+   skills/notqed-prove/SKILL.md
+     from skills/lean-proof/SKILL.md
+     Modified by NotQED: see above. The one-step-at-a-time rule, the error priority, hardest-case-first and the
+     generalize-first advice are reworded.
+
+   skills/notqed-lean-setup/SKILL.md
+     from skills/mathlib-build/SKILL.md (cache and quiet-build advice only)
+     Modified by NotQED: reworded and extended with the newcomer steps, which are NotQED's own. skills/lean-setup was
+     read and not used: it describes building the Lean compiler repository.
+
+   skills/notqed-mathlib-style/SKILL.md
+     from skills/mathlib-review/SKILL.md, skills/mathlib-pr/SKILL.md and skills/mathlib-build/SKILL.md
+     Modified by NotQED: condensed and reworded, with the lean4-skills material above.
+
+------------------------------------------------------------------------------------------------------------------
+3. gonzalgo
+   Repo:      https://github.com/vince-gonzalez/gonzalgo
+   License:   Apache-2.0 (licenses/gonzalgo/LICENSE)
+   Copyright: Copyright (c) 2026 Vince Gonzalez
+   NOTICE:    kept verbatim as licenses/gonzalgo/NOTICE. It concerns src/gonzalgo/lean_files/OmegaFix.lean, a file
+              derived from Lean 4 (Lean FRO, Apache-2.0). NotQED does not contain that file or anything derived from it.
+   Read at:   e753a946a9f92fb1fd27bb2217d36a6a06c75b64  (main, 2026-11-12)
+
+   skills/notqed-sorry-provenance/SKILL.md
+     from skills/lean-generated-proof-audit/SKILL.md and skills/lean-axiom-provenance/SKILL.md
+     Modified by NotQED: condensed to the parts that need no installed tool. The three outcomes of a failed proof and
+     the reporting advice are kept in new wording; the procedures use Lean's own `#check` and `#print axioms`; the
+     `gonzalgo` commands are reduced to one optional pointer. The measured figures quoted are the upstream's
+     (Gonzalez, 2026, Zenodo 10.5281/zenodo.21769846).
+
+------------------------------------------------------------------------------------------------------------------
+Linked, not used:
+
+- lean-lsp-mcp (MIT), an MCP server: https://github.com/oOo0oOo/lean-lsp-mcp
+- leanscreen (FSL-1.1-Apache-2.0, source available, not open source): https://github.com/ibrahimmian36/leanscreen
+
+NotQED's own license is Apache-2.0 (LICENSE), Copyright Agentum Cloud, LLC.

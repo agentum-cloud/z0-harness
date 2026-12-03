@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Read-only report over ledger/findings.jsonl (or the file given as argument). Standard library only.
+Exit 1 on any malformed row; always prints how many rows it read."""
+import json, re, sys
+from pathlib import Path
+from collections import Counter
+
+SEV = ("blocks-merge", "fix-before-use", "record")
+OUT = ("fixed", "accepted-as-limit", "disputed-by-author-and-reviewer-agreed")
+FOUND = ("reviewer", "author", "tool")
+VERD = ("merge", "do-not-merge")
+STR = ("id", "date", "project", "round", "claim", "source")
+# pattern numbers are the "## N." headings of references/defect-patterns.md, so the bound cannot drift from the list
+NPAT = len(re.findall(r"^## \d+\. ", (Path(__file__).resolve().parent.parent / "references/defect-patterns.md").read_text(encoding="utf-8"), re.M))
+if not NPAT: sys.exit("error: no patterns found in references/defect-patterns.md")
+path = sys.argv[1] if len(sys.argv) > 1 else "ledger/findings.jsonl"
+
+def bad(n, msg):
+    print(f"error: row {n}: {msg}" if n else f"error: {msg}", file=sys.stderr); return 1
+
+rows, errs, ids, read = [], 0, set(), 0
+for n, line in enumerate(open(path, encoding="utf-8"), 1):
+    if not line.strip(): continue
+    read += 1
+    try: r = json.loads(line)
+    except ValueError: errs += bad(n, "not JSON"); continue
+    if not isinstance(r, dict): errs += bad(n, "not an object"); continue
+    p = r.get("pattern")
+    for k in STR:
+        if k != "source" and not (isinstance(r.get(k), str) and r[k]): errs += bad(n, f"missing {k}")
+    for k, ok in (("severity", SEV), ("outcome", OUT), ("found_by", FOUND), ("verdict", VERD)):
+        if r.get(k) not in ok: errs += bad(n, f"bad {k}")
+    if not ((isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= NPAT) or p == "new"): errs += bad(n, "bad pattern")
+    if p == "new" and not r.get("pattern_name"): errs += bad(n, "pattern new needs pattern_name")
+    if r.get("id") in ids: errs += bad(n, "duplicate id")
+    ids.add(r.get("id")); rows.append(r)
+print(f"rows read: {read} ({path})")
+rounds = {}
+for r in rows: rounds.setdefault(r.get("round"), []).append(r)
+for rid, rs in rounds.items():
+    v = {r.get("verdict") for r in rs}
+    if len(v) > 1: errs += bad(0, f"round {rid} has mixed verdicts")
+    if v == {"merge"} and any(r.get("severity") == "blocks-merge" for r in rs): errs += bad(0, f"round {rid}: merge verdict with a blocks-merge finding")
+    if v == {"do-not-merge"} and not any(r.get("severity") == "blocks-merge" for r in rs): errs += bad(0, f"round {rid}: do-not-merge verdict without a blocks-merge finding")
+if errs: print(f"FAILED: {errs} problem(s)"); sys.exit(1)
+pat = lambda r: str(r["pattern"]) if r["pattern"] != "new" else "new:" + r["pattern_name"]
+print("\nround  verdict        findings  blocks-merge  fix-before-use  record  patterns")
+for rid, rs in rounds.items():
+    s, c = Counter(r["severity"] for r in rs), Counter(map(pat, rs))
+    print(f"{rid:<6} {rs[0]['verdict']:<14} {len(rs):>8}  {s['blocks-merge']:>12}  {s['fix-before-use']:>14}  {s['record']:>6}  " + ", ".join(sorted(c)))
+run, runs = 0, []
+for rs in rounds.values():
+    run += 1
+    if rs[0]["verdict"] == "merge": runs.append(run); run = 0
+print("\nrounds per merge verdict (counting from the first round after the previous merge):", " ".join(map(str, runs)) or "none")
+if run: print(f"rounds since the last merge verdict: {run}")
+print("\nby pattern: " + ", ".join(f"{k}={v}" for k, v in sorted(Counter(map(pat, rows)).items(), key=lambda kv: (-kv[1], kv[0]))))
+t = Counter(r["severity"] for r in rows); o = Counter(r["outcome"] for r in rows)
+print(f"totals: {len(rows)} findings in {len(rounds)} rounds; " + ", ".join(f"{k}={t[k]}" for k in SEV) + "; " + ", ".join(f"{k}={o[k]}" for k in OUT))

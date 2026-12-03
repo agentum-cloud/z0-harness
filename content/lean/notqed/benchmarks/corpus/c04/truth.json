@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 13,
+  "location": "gate_sound",
+  "explanation": "A failed listing (`none`) becomes the empty list through `getD []`, and `all` over the empty list is true, so the gate passes when it checked nothing. The theorem is silent about the files the listing never returned.",
+  "split": "dev",
+  "difficulty": 2
+}

@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 10,
+  "location": "writes_confined",
+  "explanation": "Only writes are confined. `run` reads table 0 when it recomputes a table it owns, so a module does depend on a table it does not own. The docstring claims it cannot see foreign tables; the model contains reads and the theorem does not cover them.",
+  "split": "heldout",
+  "difficulty": 2
+}

@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 2,
+  "location": "audited_refines_plain",
+  "explanation": "`Audited` is defined as `Plain` conjoined with an extra rule, so the theorem is the first projection of its own definition. It restates the definition and shows nothing about a machine built independently.",
+  "split": "dev",
+  "difficulty": 1
+}

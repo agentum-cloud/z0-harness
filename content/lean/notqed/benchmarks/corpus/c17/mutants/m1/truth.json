@@ -1,0 +1,9 @@
+{
+  "defective": true,
+  "pattern": 4,
+  "location": "without_check_foreign_succeeds",
+  "explanation": "The control now states that the owner field is unchanged, which is also true of the correct operation. It no longer shows that a foreign actor can change the balance when the check is removed.",
+  "split": "dev",
+  "difficulty": 2,
+  "parent": "c17"
+}

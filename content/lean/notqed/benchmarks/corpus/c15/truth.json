@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 6,
+  "location": "upgrade_chain",
+  "explanation": "There are two orders, version order and contract order, with no map from one to the other. The theorem is transitivity of the version order, which says nothing about capabilities; a later version number may provide less. The docstring claims a statement about capabilities.",
+  "split": "dev",
+  "difficulty": 2
+}

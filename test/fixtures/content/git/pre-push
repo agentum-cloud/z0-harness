@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+# fixture pre-push: the installer tests only ask it for `--layout` (the real one is in content/git/pre-push)
+import json, subprocess, sys
+if sys.argv[1:] == ["--layout"]:
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, universal_newlines=True)
+    ok = r.returncode == 0
+    print(("normal " + json.dumps(r.stdout.rstrip("\n"))) if ok else 'odd "not inside a git repository"')
+    sys.exit(0 if ok else 1)

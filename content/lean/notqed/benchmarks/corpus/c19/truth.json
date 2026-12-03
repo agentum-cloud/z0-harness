@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 12,
+  "location": "lint_accepts_wellformed",
+  "explanation": "The lint looks only at the first write. The theorem proves one direction (a rule-following program passes) and the docstring claims 'exactly': a program whose second write goes to a foreign table also passes. Soundness of the lint against the rule is not proved and is false.",
+  "split": "heldout",
+  "difficulty": 2
+}

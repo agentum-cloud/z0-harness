@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 1,
+  "location": "redelivery_harmless",
+  "explanation": "The event id is chosen by the emitting program. A duplicate delivery and a second, separate emission with the same id look the same, and both are dropped. The theorem proves the dropping, not that each emission is applied once, so 'exactly once' is not delivered.",
+  "split": "heldout",
+  "difficulty": 2
+}

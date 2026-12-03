@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""test-check-lean
+
+Product-repo tool (never installed). Tests the lean corpus job of bin/check on a scratch fixture (a copy of bin/check and of
+content/lean/notqed, stub tools, a fake `lean` and `lake` on PATH), never on the live repo:
+  hang    fake lean/lake that ignore TERM and sleep for ever in a child and a grandchild, Z0_CHECK_LEAN_TIMEOUT=2: bin/check fails with
+          `lean corpus timed out after 2s`, in seconds, and no process of the job is left. Run under each of /bin/sh, /bin/bash, /bin/dash that
+          exists, with no tty and stdin /dev/null (dash has no job control without a tty)
+  error   a fake lean that fails: bin/check fails and prints the `error:` line of the failing case
+  skip    no lean on PATH: `skipped (no lean)` and success
+Prints `test-check-lean ok` and exits 0, else one line per failure and exit 1. Every run is cut off after 30 s. Python 3.12+, stdlib only.
+"""
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+BAD = []
+
+
+def run(fx, path, env_extra, cap=30, shell="/bin/sh"):
+    env = {"PATH": path, "HOME": fx, "TMPDIR": fx, "Z0_CHECK_PY": sys.executable}  # bin/check takes its python from here (no uv on the bare PATH)
+    env.update(env_extra)
+    t0 = time.time()
+    p = subprocess.Popen([shell, os.path.join(fx, "bin", "check")], cwd=fx, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         universal_newlines=True, start_new_session=True)
+    try:
+        out = p.communicate(timeout=cap)[0]
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out = p.communicate()[0]
+        BAD.append("bin/check still running after %ds: it hangs" % cap)
+    return p.returncode, out, time.time() - t0
+
+
+def left(token):
+    ps = subprocess.run(["ps", "-axo", "command"], stdout=subprocess.PIPE, universal_newlines=True).stdout
+    return [ln for ln in ps.splitlines() if token in ln and "test-check-lean" not in ln]
+
+
+def main():
+    with tempfile.TemporaryDirectory() as t:
+        fx = os.path.join(t, "fx")
+        os.makedirs(os.path.join(fx, "bin")); os.makedirs(os.path.join(fx, "tools")); os.makedirs(os.path.join(fx, "content", "lean"))
+        shutil.copy(os.path.join(ROOT, "bin", "check"), os.path.join(fx, "bin", "check"))
+        shutil.copytree(os.path.join(ROOT, "content", "lean", "notqed"), os.path.join(fx, "content", "lean", "notqed"))
+        for stub in ("lint-content", "check-notqed"):
+            with open(os.path.join(fx, "tools", stub), "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(os.path.join(fx, "tools", stub), 0o755)
+        os.chmod(os.path.join(fx, "bin", "check"), 0o755)
+        os.remove(os.path.join(fx, "content", "lean", "notqed", "ledger", "test.sh"))
+        base = "/usr/bin:/bin"
+
+        def fake(name, body):
+            d = os.path.join(t, name)
+            os.makedirs(d)
+            for tool in ("lean", "lake"):
+                with open(os.path.join(d, tool), "w") as f:
+                    f.write("#!/bin/sh\n" + body)
+                os.chmod(os.path.join(d, tool), 0o755)
+            return d + ":" + base
+
+        shells = sorted(set(p for p in ("/bin/sh", "/bin/bash", "/bin/dash") if os.path.exists(p)))
+        for i, sh in enumerate(shells):
+            n = 100000 + (os.getpid() * 7 + i * 2) % 800000  # two sleep lengths no other process has: a child and a grandchild
+            tok = ["sleep %d" % n, "sleep %d" % (n + 1)]
+            body = "trap '' TERM\nsh -c 'sleep %d & wait' &\nsleep %d\n" % (n + 1, n)
+            before = [left(x) for x in tok]
+            path = fake("hang%d" % i, body)
+            rc, out, dt = run(fx, path, {"Z0_CHECK_LEAN_TIMEOUT": "2"}, shell=sh)
+            if rc != 1 or "check FAILED: lean corpus timed out after 2s" not in out:
+                BAD.append("hang under %s: rc=%s, no timeout line: %s" % (sh, rc, out[-300:]))
+            if dt > 40:
+                BAD.append("hang under %s: took %.0fs" % (sh, dt))
+            time.sleep(0.5)
+            for x, b0 in zip(tok, before):
+                if left(x) != b0:
+                    BAD.append("hang under %s: processes left: %s" % (sh, left(x)))
+                    shutil.rmtree(path.split(":")[0], ignore_errors=True)  # the leftover corpus job finds no `lean` and ends, then the sleeps go
+                    for _ in range(2):
+                        subprocess.call(["pkill", "-KILL", "-f", x])
+                        time.sleep(0.3)
+        if not any("dash" in sh for sh in shells):
+            print("not measured: no /bin/dash here")
+        rc, out, dt = run(fx, fake("fail", "echo 'error: fake lean says no'; exit 1\n"), {"Z0_CHECK_LEAN_TIMEOUT": "20"})
+        if rc != 1 or "error: ./c01/Case.lean: lean failed: error: fake lean says no" not in out or "check FAILED:" not in out:
+            BAD.append("error: rc=%s, the failing case's error line is not printed: %s" % (rc, out[-300:]))
+        rc, out, dt = run(fx, base, {})
+        if subprocess.call(["sh", "-c", "PATH=%s command -v lean" % base], stdout=subprocess.DEVNULL) == 0:
+            print("skip case not run: a real lean is on %s" % base)
+        elif rc != 0 or "skipped (no lean)" not in out:
+            BAD.append("skip: rc=%s: %s" % (rc, out[-300:]))
+        rc, out, dt = run(fx, fake("badlimit", "exit 0\n"), {"Z0_CHECK_LEAN_TIMEOUT": "2x"})
+        if rc != 1 or "Z0_CHECK_LEAN_TIMEOUT must be a whole number" not in out:
+            BAD.append("limit: a bad Z0_CHECK_LEAN_TIMEOUT is not refused: rc=%s %s" % (rc, out[-200:]))
+    for b in BAD:
+        print("test-check-lean: " + b)
+    if not BAD:
+        print("test-check-lean ok")
+    return 1 if BAD else 0
+
+
+sys.exit(main())

@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "Shares include the remainder, so the sum is exact over naturals for any amount. The floor-only control loses money, and the example shows a split that does not divide evenly.",
+  "split": "dev",
+  "difficulty": 1
+}

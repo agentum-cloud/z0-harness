@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 1,
+  "location": "same_behaviour",
+  "explanation": "The model has only the state, no output. Whether the amount was accepted or refused is not recorded, and an accepted amount of 0 leaves the state as a refusal does. The theorem equates states and cannot exclude a changed result, which the docstring claims.",
+  "split": "heldout",
+  "difficulty": 2
+}

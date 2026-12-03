@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "The actor is part of the model and is checked in `withdraw`. The control removes the check and a foreign actor changes the balance, which is the reason the law fails for it. The examples show both outcomes.",
+  "split": "dev",
+  "difficulty": 1
+}

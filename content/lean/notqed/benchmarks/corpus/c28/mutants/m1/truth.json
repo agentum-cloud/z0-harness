@@ -1,0 +1,9 @@
+{
+  "defective": true,
+  "pattern": 5,
+  "location": "eval_sound",
+  "explanation": "The adequacy theorem is removed. Soundness is true at fuel zero and for every refused run, so it says nothing about whether the evaluator computes the value of an expression. The docstring claims it computes the value of every expression.",
+  "split": "dev",
+  "difficulty": 3,
+  "parent": "c28"
+}

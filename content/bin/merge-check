@@ -1,0 +1,464 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""merge-check <id>: the lead's test before a merge. Python 3.12+, stdlib only. `merge-check --test` runs on fixtures.
+
+Exit 0 and the line `merge ok <id>` only when story <id> has _z0-docs/stories/<id>/findings.md, no open finding in it, and
+_z0-docs/stories/<id>/verdict.md whose FIRST line is exactly `PASS` (only the line terminator, LF or CRLF, may follow: `PASS ` is not ok). Otherwise exit 1 and one line per reason.
+Exit 2 for a wrong command line. The same test as the pre-push hook, with the same formats:
+- findings.md: a finding starts at column 0 with `#<N>` (N decimal), e.g. `#3 high, file:line, text`; `##` headings are not findings.
+- acks.md: a whole line `ack #<N> <sha>` (7 to 40 hex digits) or `ack #<N> wontfix: <reason of at least 3 words>`.
+  A finding is OPEN when it has no valid ack; a malformed ack does not count. The same `#N` twice in findings.md is malformed
+  (`duplicate finding #N: numbers are never reused across rounds`): exit 1.
+- <id> is [A-Za-z0-9][A-Za-z0-9._-]*, never "." or "..".
+The files are read from the MAIN worktree (the parent of `git rev-parse --git-common-dir` of the current directory), so it gives the
+same answer from any linked worktree. Gates fail CLOSED: an unreadable file (a link, a FIFO, a device, over 1 MB) or an error is a
+refusal, never an ok. Only `rev-parse` is run, in a clean environment that cannot reach a transport. A findings.md or acks.md that is
+not UTF-8 text is malformed. A repository of another user (dubious ownership) and the layouts of pre-push's docstring are refused with
+the cause named, as pre-push does (an odd layout, a bare repository or a submodule for example, exits 1: not supported in v0.1).
+Design limit, plainly: the gate reads findings.md and acks.md from the work tree on disk, so deleting or editing them on purpose defeats it
+(so does a checkout that leaves them missing). It stops the habit of an honest agent; it is not a sandbox. `.git/info/grafts` is not
+covered by GIT_NO_REPLACE_OBJECTS (informational: a graft or a cherry-pick can hide the "contains the tip" check).
+"""
+# --- shared block: identical in gate, merge-check and pre-push (each --test compares it with content/git/pre-push when run from the repo) ---
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+DOCS = "_z0-docs"  # the folder of the process records (one constant; the name of the folder is not a setting)
+
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a story id; fullmatch only; never "." or ".."
+DEFAULTS = {"story_branch": "story/{id}", "default_branch": "main", "gate": "make check"}
+MAX = 1 << 20  # no file read here is larger than 1 MB
+_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")  # C0, DEL, C1 (incl. ESC), line separators, bidi marks
+
+
+def clean(x, n=200):
+    """Text for a terminal or a tool result: control characters become spaces, runs of blanks one, at most n characters."""
+    return " ".join(_CTRL.sub(" ", str(x)).split())[:n]
+
+
+class Dubious(ValueError):
+    pass
+
+
+def git(args, cwd=None):
+    """(exit code, stdout) of a git command that cannot run a program named by the repository: a fresh environment (no caller GIT_*
+    except GIT_DIR and GIT_COMMON_DIR, no user or system config), core.fsmonitor and core.hooksPath switched off. Callers use only
+    rev-parse and `merge-base --is-ancestor` here: never status, diff, add, commit or checkout (filters, textconv and fsmonitor run
+    programs). No call may reach a transport: GIT_NO_LAZY_FETCH stops the fetch of a missing object in a partial clone (that fetch runs
+    core.sshCommand, remote.<name>.uploadpack, a remote helper); GIT_ALLOW_PROTOCOL (a name that is no protocol) refuses every transport that
+    is tried anyway, on old gits too, whatever protocol.<name>.allow the repository sets; protocol.allow=never is a second line. No
+    replace refs: a `git replace` must not change what is-ancestor says.
+    Dubious ownership (a repository of another user, the global safe.directory is not read) raises Dubious, never a silent "no repository"."""
+    env = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": "z0-harness-none"}
+    for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_TEST_ASSUME_DIFFERENT_OWNER"):  # the last one only makes git stricter (tests)
+        if k in os.environ:
+            env[k] = os.environ[k]
+    r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                       "-c", "protocol.allow=never"] + list(args), cwd=cwd, env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if r.returncode == 128 and b"dubious ownership" in r.stderr:
+        raise Dubious("git refused this repository (dubious ownership: add it to your global safe.directory yourself)")
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+class Unsupported(ValueError):
+    pass
+
+
+def main_worktree(cwd=None):
+    """The main worktree of the repository around cwd, when it can be told; else Unsupported (a ValueError).
+    NORMAL = the common git dir (git resolves links) is named `.git`, is not configured as bare, has an index file (a bare clone has none),
+    and its work tree is its parent: `git --git-dir=<it> rev-parse --show-toplevel` run in the parent says the parent (so a repo-local
+    core.worktree that moves the work tree away makes it odd, from the main checkout AND from every linked worktree), and in the main checkout
+    the toplevel git finds is that parent too (--separate-git-dir). Everything else (bare, submodule, --separate-git-dir, a failed probe) is
+    unsupported in v0.1: pre-push refuses, merge-check exits 1, gate prints no ok line. No file or setting names the main worktree by hand.
+    Rule about config, exactly: config ALONE can only move a repository from normal to odd (core.bare=true, core.worktree elsewhere). Config
+    PLUS a forged index file can make a bare layout look normal (`core.bare=false` and `touch .git/index` in a bare clone): two deliberate
+    writes inside .git, the same power as `git push --no-verify` (denied by story 5) or deleting the hook; either one alone is still refused.
+    Also NOT caught, deliberate: a `.git` moved away or linked by hand (a `gitdir:` file or a symlink) with a worktree added and the push
+    made from there. core.worktree is checked in the REPOSITORY's own config only (the user's global config is not read, by design): one set
+    only there, on a `store/.git` layout, is not caught, nor is a push from the git dir's parent."""
+    rc, out = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd)
+    d = out.rstrip("\n")
+    if rc != 0 or not os.path.isabs(d):
+        raise ValueError("not inside a git repository")
+    top = os.path.dirname(d)
+    noindex = False
+    if os.path.basename(d) != ".git":
+        why = "the git dir is not named .git"
+    elif git(["--git-dir=" + d, "rev-parse", "--is-bare-repository"], top)[1].strip() != "false":
+        why = "the repository is configured as bare"
+    elif not os.path.isfile(os.path.join(d, "index")):
+        why, noindex = "no index file", True
+    elif os.path.realpath(git(["--git-dir=" + d, "rev-parse", "--show-toplevel"], top)[1].rstrip("\n")) != os.path.realpath(top):
+        why = "the work tree is not the parent of the git dir (core.worktree?)"
+    elif os.path.realpath(git(["rev-parse", "--absolute-git-dir"], cwd)[1].rstrip("\n")) == os.path.realpath(d):
+        rc, t = git(["rev-parse", "--show-toplevel"], cwd)  # in the main checkout the toplevel git finds must be the parent too
+        why = None if rc == 0 and os.path.realpath(t.rstrip("\n")) == os.path.realpath(top) else "the work tree is not the parent of the git dir"
+    else:
+        why = None  # a linked worktree whose common git dir is that normal .git
+    if why is None:
+        return top
+    if noindex:
+        raise Unsupported("this repository has no index file (a fresh git init before the first git add, or clone --no-checkout), so the push "
+                          "gate cannot check it. Populate the work tree and the index yourself in the main checkout (for example a normal "
+                          "checkout of your branch; this can overwrite files that git ignores, so save local work first), then retry. "
+                          "This gate runs no command for you.")
+    if git(["rev-parse", "--show-superproject-working-tree"], cwd)[1].strip():
+        layout = "a submodule"
+    elif git(["rev-parse", "--is-bare-repository"], cwd)[1].strip() == "true":
+        layout = "a bare repository"
+    elif os.path.realpath(git(["rev-parse", "--absolute-git-dir"], cwd)[1].rstrip("\n")) == os.path.realpath(d):
+        layout = "a repository with a separate git dir (--separate-git-dir)"
+    else:
+        layout = "a linked worktree of a bare repository or of a repository with a separate git dir"
+    raise Unsupported("layout: %s (%s; git dir %s); this layout is not supported by the push gate in v0.1: ask the owner of the repository"
+                      % (layout, why, clean(d)))
+
+
+def read_rel(root, *parts):
+    """Bytes of root/p1/.../pn, or None when a part does not exist. ValueError when a part is a symbolic link, the file is not a
+    regular file (FIFO, device) or is over 1 MB. Opens with O_NOFOLLOW|O_NONBLOCK and checks with fstat, so a cloned repo cannot
+    make us hang (FIFO) or read from elsewhere (a link to /dev/zero or to a file outside)."""
+    fds = []
+    try:
+        fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        try:
+            for p in parts[:-1]:
+                fds.append(os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+            fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise ValueError("cannot read %s (%s)" % (clean("/".join(parts)), e.strerror))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            raise ValueError("%s is not a regular file" % clean("/".join(parts)))
+        chunks, n = [], 0
+        while n <= MAX:
+            b = os.read(fds[-1], MAX + 1 - n)
+            if not b:
+                break
+            chunks.append(b)
+            n += len(b)
+        if n > MAX:
+            raise ValueError("%s is over 1 MB" % clean("/".join(parts)))
+        return b"".join(chunks)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def config(root, key):
+    """Value of `key` in root/.z0-harness/config.json (read like _hook.config: never followed, never blocking, 1 MB at most), or its
+    default when the file or the key is missing. A gate must not guess: a file that is not a JSON object, or a value of the wrong
+    kind, is a ValueError, not a default. story_branch: a string with `{id}` once. default_branch: a string. gate: a non-empty string."""
+    raw = read_rel(root, ".z0-harness", "config.json")
+    data = {}
+    if raw is not None:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("config.json is not a JSON object")
+    v = data[key] if key in data else DEFAULTS[key]
+    if not isinstance(v, str) or not v.strip() or "\x00" in v:
+        raise ValueError("config %s must be a non-empty string" % key)
+    if key == "gate":
+        if len(v) > 4096:
+            raise ValueError("config gate is over 4096 characters")
+    elif len(v) > 200 or _CTRL.search(v) or (key == "story_branch" and v.count("{id}") != 1):
+        raise ValueError("config %s is not a valid %s" % (key, "pattern with {id} once" if key == "story_branch" else "branch name"))
+    return v
+def _num(s):
+    return s.lstrip("0") or "0"  # #03 and #3 are the same finding
+
+
+def _lines(raw):
+    """Lines of a findings or acks file. Not UTF-8 text (UTF-16, binary: a NUL byte) is a ValueError, never zero findings."""
+    try:
+        if b"\x00" in raw:
+            raise UnicodeDecodeError("utf-8", b"", 0, 1, "NUL")
+        return raw.decode("utf-8").lstrip("\ufeff").split("\n")
+    except UnicodeDecodeError:
+        raise ValueError("not UTF-8 text without NUL bytes (UTF-16?): malformed")
+
+
+def parse_findings(raw):
+    """[(N, line)] of the findings in findings.md: a finding starts at column 0 with `#<digits>`. The same N twice (#3 and #03 too) is
+    a ValueError: numbers are never reused, so an old ack of #1 cannot close a new #1."""
+    out = {}
+    for ln in _lines(raw):
+        m = re.match(r"#([0-9]+)", ln)
+        if m:
+            n = _num(m.group(1))
+            if n in out:
+                raise ValueError("duplicate finding #%s: numbers are never reused across rounds" % n)
+            out[n] = ln.rstrip()
+    return list(out.items())
+
+
+def parse_acks(raw):
+    """Set of N acknowledged in acks.md: a whole line `ack #N <sha>` (7 to 40 hex digits) or `ack #N wontfix: <at least 3 words>`."""
+    done = set()
+    for ln in _lines(raw):
+        ln = ln.rstrip()
+        m = re.fullmatch(r"ack #([0-9]+) ([0-9a-fA-F]{7,40})", ln)
+        w = re.fullmatch(r"ack #([0-9]+) wontfix: (.*)", ln)
+        if m or (w and not _CTRL.search(w.group(2)) and len(w.group(2).split()) >= 3):  # printable text, at least 3 words
+            done.add(_num((m or w).group(1)))
+    return done
+
+
+def open_findings(root, sid):
+    """[(N, line)] of the findings of story sid with no valid ack ([] when it has no findings.md). ValueError when a file cannot be read."""
+    raw = read_rel(root, DOCS, "stories", sid, "findings.md")
+    if raw is None:
+        return []
+    acks = read_rel(root, DOCS, "stories", sid, "acks.md")
+    done = parse_acks(acks) if acks is not None else set()
+    return [(n, ln) for n, ln in parse_findings(raw) if n not in done]
+
+
+def list_stories(root):
+    """Ids of the folders under _z0-docs/stories/ of root: names that are valid ids and not plain files. ValueError if _z0-docs or
+    stories is a link or not a directory."""
+    try:
+        fd = os.open(os.path.join(root, DOCS), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise ValueError("cannot read %s (%s)" % (DOCS, e.strerror))
+    try:
+        try:
+            fd2 = os.open("stories", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            raise ValueError("cannot read _z0-docs/stories (%s)" % e.strerror)
+        try:
+            names = sorted(n for n in os.listdir(fd2) if ID.fullmatch(n))
+            return [n for n in names if not stat.S_ISREG(os.stat(n, dir_fd=fd2, follow_symlinks=False).st_mode)]
+        finally:
+            os.close(fd2)
+    finally:
+        os.close(fd)
+# --- end of shared block ---
+
+
+def main(argv):
+    if len(argv) != 1:
+        sys.stderr.write("usage: merge-check <id>\n")
+        return 2
+    sid = argv[0]
+    if not ID.fullmatch(sid):
+        print("merge-check: refused, %s is not a story id" % clean(sid))
+        return 1
+    why = []
+    try:
+        root = main_worktree()
+        raw = read_rel(root, DOCS, "stories", sid, "findings.md")
+        if raw is None:
+            why.append("no _z0-docs/stories/%s/findings.md" % sid)
+        else:
+            why += ["open finding: %s" % clean(ln, 120) for _, ln in open_findings(root, sid)]
+        v = read_rel(root, DOCS, "stories", sid, "verdict.md")
+        first = v.decode("utf-8", "replace").lstrip("\ufeff").split("\n", 1)[0] if v is not None else None
+        first = first[:-1] if first and first.endswith("\r") else first
+        if first is None:
+            why.append("no _z0-docs/stories/%s/verdict.md" % sid)
+        elif first != "PASS":
+            why.append("verdict.md first line is not PASS: %s" % clean(first, 80))
+    except Exception as e:
+        why.append("cannot check (%s: %s)%s" % (type(e).__name__, clean(e, 600), "; merge refused to be safe" if isinstance(e, Dubious) else ""))
+    if why:
+        print("merge-check: refused, story %s:\n  %s" % (sid, "\n  ".join(why)))
+        return 1
+    print("merge ok %s" % sid)
+    return 0
+
+
+def _test():
+    """Fixtures only: temp repos; the live repo is never read."""
+    me = os.path.abspath(__file__)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
+
+    def run(args, cwd, e=None, timeout=20):
+        return subprocess.run(args, cwd=cwd, env=e or env, universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+
+    def mc(cwd, *a, e=None):
+        r = run([sys.executable, me] + list(a), cwd, e)
+        return r.returncode, r.stdout, r.stderr
+
+    def put(path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def ok(cwd, sid):
+        rc, out, err = mc(cwd, sid)
+        assert (rc, out, err) == (0, "merge ok %s\n" % sid, ""), (sid, rc, out, err)
+
+    def no(cwd, sid, *words, e=None):
+        rc, out, err = mc(cwd, sid, e=e)
+        assert rc == 1 and "merge ok" not in out + err and out.startswith("merge-check: refused"), (sid, rc, out, err)
+        for w in words:
+            assert w in out, (w, out)
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        repo, wt = tmp + "/repo", tmp + "/wt"
+        os.makedirs(repo)
+        put(repo + "/a.txt", "a\n")
+        for a in (["init", "-q", "-b", "main"], ["add", "a.txt"], ["commit", "-q", "-m", "x"], ["branch", "story/9"], ["worktree", "add", "-q", wt, "story/9"]):
+            assert run(["git"] + a, repo).returncode == 0, a
+        st = repo + "/_z0-docs/stories/"
+        f = lambda sid, name: "%s%s/%s" % (st, sid, name)  # noqa: E731
+        put(f("9", "findings.md"), "# F\n#1 high, a:1, bug\n#2 low, b:2, nit\n")
+        put(f("9", "verdict.md"), "PASS\nreviewed\n")
+        no(repo, "9", "open finding: #1 high, a:1, bug", "open finding: #2 low")
+        put(f("9", "acks.md"), "ack #1 deadbee\nack #2 wontfix: a few words\n")
+        ok(repo, "9")
+        ok(wt, "9")  # from a linked worktree: the same answer, read from the main worktree
+        put(wt + "/_z0-docs/stories/9/findings.md", "")  # a worktree's own copy cannot hide anything
+        put(wt + "/_z0-docs/stories/9/acks.md", "")
+        ok(wt, "9")
+        put(f("9", "acks.md"), "ack #1 deadbee\nack #2 wontfix: two words\n")
+        no(wt, "9", "#2 low")
+        no(repo, "9", "#2 low")
+        put(f("9", "acks.md"), "ack #1 deadbee\nack #2 abc12\n")
+        no(repo, "9", "#2 low")
+        put(f("9", "acks.md"), "ack #1 deadbee\nack #2 deadbee\n")
+        ok(repo, "9")
+        # a duplicate #N is malformed, whatever the acks say
+        put(f("9", "findings.md"), "#1 old, acked\n#2 b\n#1 new, reused number\n")
+        out = no(repo, "9", "duplicate finding #1: numbers are never reused across rounds")
+        put(f("9", "findings.md"), "#1 old\n#02 b\n#2 c\n")
+        no(repo, "9", "duplicate finding #2: numbers are never reused across rounds")
+        put(f("9", "findings.md"), "# F\n#1 high, a:1, bug\n#2 low, b:2, nit\n")
+        ok(repo, "9")
+        # the verdict: first line exactly PASS
+        for v, good in (("PASS", True), ("PASS\r\n", True), ("PASS\nmore", True), ("PASS   \nmore", False), ("PASS \n", False), ("PASS\t\n", False), ("PASS\r\r\n", False), ("\ufeffPASS\n", True), ("FIX\nPASS\n", False), ("", False),
+                        ("\nPASS\n", False), ("pass\n", False), ("PASS on abc\n", False), (" PASS\n", False), ("# PASS\n", False), ("FAIL\n", False)):
+            put(f("9", "verdict.md"), v)
+            if good:
+                ok(repo, "9")
+            else:
+                no(repo, "9", "verdict.md first line is not PASS")
+        os.unlink(f("9", "verdict.md"))
+        no(repo, "9", "no _z0-docs/stories/9/verdict.md")
+        put(f("9", "verdict.md"), "PASS\n")
+        # a story that does not exist, has no findings file, or has a bad id
+        no(repo, "8", "no _z0-docs/stories/8/findings.md", "no _z0-docs/stories/8/verdict.md")
+        put(f("7", "verdict.md"), "PASS\n")
+        no(repo, "7", "no _z0-docs/stories/7/findings.md")  # a verdict without a findings file is not enough
+        put(f("19", "findings.md"), "#1 open\n")
+        put(f("19", "verdict.md"), "PASS\n")
+        no(repo, "19", "#1 open")
+        ok(repo, "9")  # 9 is not 19
+        # a file named z0-harness-main changes nothing (nothing names the main worktree by hand): the real, open story still says not ok
+        put(tmp + "/fakemain/_z0-docs/stories/19/findings.md", "")
+        put(tmp + "/fakemain/_z0-docs/stories/19/verdict.md", "PASS\n")
+        put(repo + "/.git/z0-harness-main", tmp + "/fakemain\n")
+        no(repo, "19", "#1 open")
+        no(wt, "19", "#1 open")
+        os.unlink(repo + "/.git/z0-harness-main")
+        for bad in (".", "..", "", "a/b", "../9", "9/", "-x", ".x", "a b", "9\n", "9 "):
+            rc, out, err = mc(repo, bad)
+            assert rc == 1 and "merge ok" not in out and "not a story id" in out, (bad, rc, out)
+        assert mc(repo)[0] == 2 and mc(repo, "9", "extra")[0] == 2 and mc(repo, "--help")[0] == 1
+        # not in a repository (or its git dir is not <worktree>/.git): refused
+        os.makedirs(tmp + "/plain")
+        no(tmp + "/plain", "9", "cannot check", e=dict(env, GIT_DIR=tmp + "/nonexistent"))
+        # unreadable files of a cloned repo: refused, never a hang, never a read through a link
+        put(f("5", "verdict.md"), "PASS\n")
+        os.symlink("/dev/zero", f("5", "findings.md"))
+        assert "cannot read" in no(repo, "5")
+        os.unlink(f("5", "findings.md"))
+        os.mkfifo(f("5", "findings.md"))
+        assert "not a regular file" in no(repo, "5")
+        os.unlink(f("5", "findings.md"))
+        put(f("5", "findings.md"), "")
+        os.symlink("/dev/zero", f("5", "acks.md"))
+        assert "cannot read" in no(repo, "5")
+        os.unlink(f("5", "acks.md"))
+        ok(repo, "5")  # an empty findings.md and a PASS: nothing open
+        os.unlink(f("5", "verdict.md"))
+        os.mkfifo(f("5", "verdict.md"))
+        assert "not a regular file" in no(repo, "5")
+        os.unlink(f("5", "verdict.md"))
+        put(tmp + "/real-verdict", "PASS\n")
+        os.symlink(tmp + "/real-verdict", f("5", "verdict.md"))  # a PASS behind a link is not read
+        assert "cannot read" in no(repo, "5")
+        os.unlink(f("5", "verdict.md"))
+        put(f("5", "verdict.md"), "PASS\n" + "x" * (MAX + 5))
+        assert "over 1 MB" in no(repo, "5")
+        put(f("5", "verdict.md"), "PASS\n")
+        os.unlink(f("5", "findings.md"))
+        put(tmp + "/h", "#1 open\n")
+        os.symlink(tmp + "/h", f("5", "findings.md"))
+        assert "cannot read" in no(repo, "5")
+        os.unlink(f("5", "findings.md"))
+        # control characters of a finding or a verdict never reach the terminal
+        put(f("5", "findings.md"), "#1 a\x1b[31mred\x07 \u202eev\n")
+        out = no(repo, "5", "#1 a [31mred ev")
+        assert "\x1b" not in out and "\x07" not in out and "\u202e" not in out
+        put(f("5", "findings.md"), "")
+        put(f("5", "verdict.md"), "PASS\x1b[2J\n")
+        out = no(repo, "5", "not PASS: PASS [2J")
+        assert "\x1b" not in out
+        # git dirs NAMED .git that are not a normal repository: refused, like pre-push does
+        os.makedirs(tmp + "/dot")
+        assert run(["git", "clone", "-q", "--bare", repo, tmp + "/dot/.git"], tmp).returncode == 0
+        assert run(["git", "worktree", "add", "-q", tmp + "/dw", "story/9"], tmp + "/dot/.git").returncode == 0
+        no(tmp + "/dw", "9", "linked worktree of a bare repository", "not supported by the push gate in v0.1", "ask the owner")
+        no(tmp + "/dot/.git", "9", "a bare repository")
+        assert run(["git", "-C", tmp + "/dot/.git", "config", "core.bare", "false"], tmp).returncode == 0  # flipping config does not make it normal
+        no(tmp + "/dw", "9", "no index file")  # still refused (no index): config alone does not make a bare repository normal
+        os.makedirs(tmp + "/store")
+        assert run(["git", "init", "-q", "-b", "main", "--separate-git-dir", tmp + "/store/.git", tmp + "/sep2"], tmp).returncode == 0
+        put(tmp + "/sep2/f.txt", "f\n")
+        assert run(["git", "add", "f.txt"], tmp + "/sep2").returncode == 0 and run(["git", "commit", "-q", "-m", "s"], tmp + "/sep2").returncode == 0
+        no(tmp + "/sep2", "9", "separate git dir", "work tree is not the parent of the git dir")
+        assert run(["git", "-C", repo, "config", "core.bare", "true"], tmp).returncode == 0  # config can make a normal repo odd, never the reverse
+        no(repo, "9", "configured as bare", "not supported by the push gate")
+        assert run(["git", "-C", repo, "config", "core.bare", "false"], tmp).returncode == 0
+        ok(repo, "9")
+        # a repository with no index file: its own message and the way out
+        assert run(["git", "clone", "-q", "--no-checkout", repo, tmp + "/nc"], tmp).returncode == 0
+        out = no(tmp + "/nc", "9", "this repository has no index file (a fresh git init before the first git add, or clone --no-checkout), so the push gate cannot check it",
+                  "Populate the work tree and the index yourself in the main checkout", "This gate runs no command for you.")
+        assert not any(w in out for w in ("read-tree", "reset", "checkout -f", "git commit", "`", "ask the owner"))
+        # dubious ownership: the cause is named
+        rc, out, err = mc(repo, "9", e=dict(env, GIT_TEST_ASSUME_DIFFERENT_OWNER="1"))
+        assert rc == 1 and "dubious ownership" in out and "merge refused to be safe" in out and "merge ok" not in out, (rc, out)
+        # a UTF-16 findings.md is malformed, not "no findings"
+        with open(f("9", "findings.md"), "wb") as fh:
+            fh.write("#1 x\n".encode("utf-16"))
+        no(repo, "9", "not UTF-8 text")
+        # the shared block is the same as pre-push's, when run from the repository layout
+        pp = os.path.join(os.path.dirname(me), "..", "git", "pre-push")
+        if os.path.exists(pp):
+            def block(path):
+                t = open(path).read()
+                return t[t.index("# --- shared block"):t.index("# --- end of shared block ---")]
+            assert block(pp) == block(me), "the shared block differs from content/git/pre-push"
+    print("merge-check self-test passed")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    else:
+        sys.exit(main(sys.argv[1:]))

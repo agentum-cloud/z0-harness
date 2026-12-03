@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 5,
+  "location": "result_capped",
+  "explanation": "The theorem holds for any fuel because running out of fuel gives `none`, and `spin` never gives a result at all. There is no adequacy lemma saying that past some fuel the result stops changing, so 'however long it runs' is not covered: it is about the cut-off run only.",
+  "split": "heldout",
+  "difficulty": 3
+}

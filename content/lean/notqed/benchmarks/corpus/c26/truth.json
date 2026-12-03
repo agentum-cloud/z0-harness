@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "Ids come from an abstract injective source, so the law fits any mechanism that never repeats an id. The control with a repeating source collides, and a concrete injective source satisfies the hypothesis.",
+  "split": "heldout",
+  "difficulty": 1
+}

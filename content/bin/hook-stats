@@ -1,0 +1,219 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""hook-stats [--since YYYY-MM-DD] [hooks.log]: how many calls each hook allowed, refused (deny) or failed (error), from the project's own log.
+Without a path it reads <CLAUDE_PROJECT_DIR or the current directory>/.z0-harness/state/hooks.log. Per hook: the three counts, the last time and the top 3 deny reasons
+(the note of the deny lines, cut to 80 characters). Read only. A line that is not exactly what the hooks write (`<utc time> <kit hook> <allow|deny|error> <tool> <note>`: too long,
+binary, a control character, an unknown hook name) is counted under `unparsed` and never shown. Python 3.12+, stdlib only. `--test` runs on fixtures only.
+"""
+import os
+import re
+import stat
+import sys
+import tempfile
+from collections import Counter
+
+HOOKS = ("go-grep", "ledger", "no-skip", "phase", "read-by-diff", "read-narrow", "stop-evidence")  # the hooks the kit ships (--test compares it with content/hooks)
+CAP = 16 << 20  # a log is read from its end, at most this many bytes
+MAX_LINE = 4096  # a hook writes one short line; a longer one is not ours
+LINE = re.compile(r"(\d{4}-\d\d-\d\d)T\d\d:\d\d:\d\dZ ([a-z0-9-]+) (allow|deny|error) (\S+)(?: (.*))?\Z", re.S)
+_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
+
+
+def clean(x):
+    return _CTRL.sub("?", str(x))
+
+
+def read_log(path):
+    """(bytes, truncated) of the last CAP bytes of a regular file; None for a missing file; False for a link, a FIFO or anything else. Never blocks, never follows a link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        start = max(0, st.st_size - CAP)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks, left = [], CAP
+        while left > 0:
+            b = os.read(fd, min(left, 1 << 20))
+            if not b:
+                break
+            chunks.append(b)
+            left -= len(b)
+        return b"".join(chunks), start > 0
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def parse(data, since=None):
+    """{hook: {allow, deny, error, last, why: Counter}} and the number of unparsed lines. A line before `since` (YYYY-MM-DD) is skipped, not counted."""
+    stats, unparsed = {}, 0
+    for raw in data.split(b"\n"):
+        if not raw:
+            continue
+        if len(raw) > MAX_LINE:
+            unparsed += 1
+            continue
+        try:
+            line = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            unparsed += 1
+            continue
+        m = None if _CTRL.search(line) else LINE.match(line)
+        if not m or m.group(2) not in HOOKS:
+            unparsed += 1
+            continue
+        if since and m.group(1) < since:
+            continue
+        s = stats.setdefault(m.group(2), {"allow": 0, "deny": 0, "error": 0, "last": "", "why": Counter()})
+        s[m.group(3)] += 1
+        s["last"] = max(s["last"], line[:20])
+        if m.group(3) == "deny":
+            s["why"][(m.group(5) or "-")[:80]] += 1
+    return stats, unparsed
+
+
+def render(stats, unparsed, path, truncated=False):
+    out = ["hook-stats %s%s" % (clean(path), " (only the last %d MB of the log were read)" % (CAP >> 20) if truncated else "")]
+    rows = [["hook", "allow", "deny", "error", "last"]] + [[h, str(s["allow"]), str(s["deny"]), str(s["error"]), s["last"]] for h, s in sorted(stats.items())]
+    w = [max(len(r[i]) for r in rows) for i in range(5)]
+    for r in rows:
+        out.append("  " + "  ".join(c.ljust(w[i]) if i in (0, 4) else c.rjust(w[i]) for i, c in enumerate(r)))
+    for h, s in sorted(stats.items()):
+        for why, n in sorted(s["why"].items(), key=lambda kv: (-kv[1], kv[0]))[:3]:
+            out.append("  %s deny %dx: %s" % (h, n, clean(why)))
+    out.append("  unparsed %d" % unparsed)
+    return "\n".join(out) + "\n"
+
+
+def default_path():
+    p = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    return os.path.join(p, ".z0-harness", "state", "hooks.log")
+
+
+def main(argv):
+    since, path = None, None
+    a = list(argv)
+    while a:
+        x = a.pop(0)
+        if x == "--since" and a and since is None and re.fullmatch(r"\d{4}-\d\d-\d\d", a[0]):
+            since = a.pop(0)
+        elif not x.startswith("-") and path is None:
+            path = x
+        else:
+            sys.stderr.write("usage: hook-stats [--since YYYY-MM-DD] [hooks.log] | --test\n")
+            return 2
+    path = path or default_path()
+    got = read_log(path)
+    if got is None:
+        print("no hooks.log yet")
+        return 0
+    if got is False:
+        print("%s is not a regular file (a link, a FIFO or unreadable): not read" % clean(path))
+        return 0
+    stats, unparsed = parse(got[0], since)
+    sys.stdout.write(render(stats, unparsed, path, got[1]))
+    return 0
+
+
+def _test():
+    import subprocess
+    here = os.path.abspath(__file__)
+    L = lambda ts, hook, dec, tool="Read", note="ok": "2026-12-0%sT10:00:00Z %s %s %s %s" % (ts, hook, dec, tool, note)
+    good = [L(1, "read-narrow", "allow")] * 3 + [L(2, "read-narrow", "deny", "Read", "700 lines")] * 2 + [L(3, "read-narrow", "deny", "Read", "x" * 200), L(3, "read-narrow", "error", "Read", "OSError: boom"),
+            L(1, "phase", "allow", "Bash"), L(2, "phase", "deny", "Bash", "a"), L(2, "phase", "deny", "Bash", "b"), L(2, "phase", "deny", "Bash", "b"), L(2, "phase", "deny", "Bash", "c"), L(2, "phase", "deny", "Bash", "d"),
+            L(1, "ledger", "allow", "-", "")]
+    # hand count: read-narrow allow 3 deny 3 error 1 last 2026-12-03T10:00:00Z; phase allow 1 deny 5 error 0; ledger allow 1 (empty note)
+    s, u = parse("\n".join(good).encode() + b"\n")
+    assert u == 0 and {h: (v["allow"], v["deny"], v["error"], v["last"]) for h, v in s.items()} == {
+        "read-narrow": (3, 3, 1, "2026-12-03T10:00:00Z"), "phase": (1, 5, 0, "2026-12-02T10:00:00Z"), "ledger": (1, 0, 0, "2026-12-01T10:00:00Z")}, (s, u)
+    assert s["read-narrow"]["why"].most_common(1) == [("700 lines", 2)] and max(len(k) for k in s["read-narrow"]["why"]) == 80, s["read-narrow"]["why"]
+    t = render(s, u, "p")
+    assert "phase deny 2x: b" in t and t.count(" phase deny ") == 3 and "phase deny 1x: a" in t and "phase deny 1x: c" in t and "deny 1x: d" not in t, t  # the top 3, ties by name
+    assert "  unparsed 0" in t, t
+    # --since keeps the lines from that day on, and skipped lines are not unparsed
+    s2, u2 = parse("\n".join(good).encode(), "2026-12-03")
+    assert u2 == 0 and {h: (v["allow"], v["deny"], v["error"]) for h, v in s2.items()} == {"read-narrow": (0, 1, 1)}, s2
+    # a deny is not an allow (the mutation of this test counts deny as allow)
+    assert s["phase"]["allow"] == 1 and s["phase"]["deny"] == 5
+    # hostile lines: all unparsed, none shown raw
+    hostile = [b"\x00\x01\x02binary\xff\xfe", b"2026-12-01T10:00:00Z read-narrow allow Read \x1b[2Jpwned", b"2026-12-01T10:00:00Z read-narrow deny Read bell\x07",
+               b"2026-12-01T10:00:00Z evil-hook allow Read ok", b"2026-12-01T10:00:00Z read-narrow maybe Read ok", b"2026-12-01T10:00:00Z read-narrow allow",
+               b"2026-12-01T10:00:00Z read-narrow allow Read \xc2\x9b2J", b"2026-12-01T10:00:00Z read-narrow deny Read \xe2\x80\xaeevil", b"not a line", b"2026-12-01T10:00:00Z read-narrow allow Read " + b"A" * 5000000,
+               b"2026-12-01 10:00:00 read-narrow allow Read ok", b"2026-12-01T10:00:00Z read-narrow allow Read ok\r"]
+    s3, u3 = parse(b"\n".join(hostile) + b"\n" + L(1, "ledger", "allow").encode() + b"\n")
+    assert u3 == len(hostile) and list(s3) == ["ledger"], (u3, s3)
+    ok = lambda x: not _CTRL.search(x.replace("\n", ""))
+    assert ok(render(s3, u3, "p\x1b[2J\u202e")) and "pwned" not in render(s3, u3, "p"), "nothing raw"
+    # a note with a control character is cut away by the hooks themselves; one that arrives anyway is unparsed (above). A bidi mark can not reach the table.
+    with tempfile.TemporaryDirectory() as d:
+        run = lambda *a, env=None: subprocess.run([sys.executable, "-I", "-B", here, *a], capture_output=True, text=True, timeout=30, env=env)
+        r = run(os.path.join(d, "none.log"))
+        assert (r.returncode, r.stdout, r.stderr) == (0, "no hooks.log yet\n", ""), r
+        lp = os.path.join(d, "hooks.log")
+        open(lp, "wb").write("\n".join(good).encode() + b"\n")
+        r = run(lp)
+        assert r.returncode == 0 and r.stderr == "" and r.stdout == render(s, 0, lp), (r.stdout, r.stderr)
+        r = run("--since", "2026-12-03", lp)
+        assert r.returncode == 0 and "phase" not in r.stdout and "read-narrow" in r.stdout, r.stdout
+        for bad in (["--since"], ["--since", "yesterday", lp], ["--bogus"], [lp, lp], ["--since", "2026-12-03", "--since", "2026-12-04", lp]):
+            r = run(*bad)
+            assert r.returncode == 2 and r.stdout == "" and "usage" in r.stderr, (bad, r)
+        # the default path: the project's own log
+        os.makedirs(os.path.join(d, "p", ".z0-harness", "state"))
+        os.rename(lp, os.path.join(d, "p", ".z0-harness", "state", "hooks.log"))
+        r = run(env={"CLAUDE_PROJECT_DIR": os.path.join(d, "p"), "HOME": d})
+        assert r.returncode == 0 and "read-narrow" in r.stdout and "phase deny 2x: b" in r.stdout, r
+        # a 5 MB line, binary, control characters in a real file: no crash, no raw output, bounded time
+        big = os.path.join(d, "big.log")
+        open(big, "wb").write(b"\n".join(hostile) + b"\n" + L(1, "ledger", "allow").encode() + b"\n" + os.urandom(200000) + b"\n")
+        r = run(big)
+        assert r.returncode == 0 and r.stderr == "" and ok(r.stdout) and "ledger" in r.stdout and "pwned" not in r.stdout, (r.returncode, r.stderr[-200:], r.stdout[:300])
+        # a log over the cap: only its end is read, and it says so
+        huge = os.path.join(d, "huge.log")
+        with open(huge, "wb") as f:
+            f.write(L(1, "phase", "deny", "Bash", "old").encode() + b"\n")
+            f.truncate(CAP + 100)
+            f.seek(0, 2)
+            f.write(b"\n" + L(2, "ledger", "allow").encode() + b"\n")
+        r = run(huge)
+        assert r.returncode == 0 and "only the last 16 MB" in r.stdout and "ledger" in r.stdout and "phase" not in r.stdout, r.stdout
+        # a FIFO or a symlink in place of the log: nothing is read, no hang
+        os.mkfifo(os.path.join(d, "fifo"))
+        r = run(os.path.join(d, "fifo"))
+        assert r.returncode == 0 and "not a regular file" in r.stdout and "not read" in r.stdout, r
+        os.symlink(big, os.path.join(d, "link"))
+        r = run(os.path.join(d, "link"))
+        assert r.returncode == 0 and "not a regular file" in r.stdout and "ledger" not in r.stdout, r
+        os.symlink("/dev/zero", os.path.join(d, "zero"))
+        r = run(os.path.join(d, "zero"))
+        assert r.returncode == 0 and "not a regular file" in r.stdout, r
+        for dev in ("/dev/null", "/dev/zero"):  # a device itself, not a link: it opens fine, only the S_ISREG check refuses it
+            r = run(dev)
+            assert r.returncode == 0 and "not a regular file" in r.stdout and "not read" in r.stdout, (dev, r)
+        os.mkdir(os.path.join(d, "dir"))
+        r = run(os.path.join(d, "dir"))
+        assert r.returncode == 0 and "not a regular file" in r.stdout, r
+    # HOOKS is the list the kit ships: in the product repo it must equal the fragments next to this file's content/hooks
+    hd = os.path.join(os.path.dirname(os.path.dirname(here)), "hooks")
+    if os.path.isdir(hd):
+        shipped = tuple(sorted(n[: -len(".fragment.json")] for n in os.listdir(hd) if n.endswith(".fragment.json")))
+        assert shipped == tuple(sorted(HOOKS)), (shipped, HOOKS)
+    print("hook-stats ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    else:
+        sys.exit(main(sys.argv[1:]))

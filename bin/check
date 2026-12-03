@@ -1,0 +1,76 @@
+#!/bin/sh
+# Runs the node tests and the python hooks' self-tests, if any exist. Empty set is green.
+set -eu
+cd "$(dirname "$0")/.."
+
+fail() { echo "check FAILED: $1" >&2; exit 1; }
+
+# Every python of this check runs on the uv-managed Python 3.12, never on the python3 of the machine: a dir with a `python3` link to it goes FIRST on PATH, so the
+# tools' `#!/usr/bin/env python3` lines, the vendored notqed scripts (not edited: they name python3) and `own` below all get it. Z0_CHECK_PY (a python path) replaces
+# uv for tools/test-check-lean, which runs a copy of this file with a bare PATH.
+if [ -n "${Z0_CHECK_PY:-}" ]; then PY=$Z0_CHECK_PY
+else
+  command -v uv >/dev/null 2>&1 || fail "uv is needed (install uv yourself: https://docs.astral.sh/uv/)"
+  PY=$(uv --no-config python find --managed-python 3.12 2>/dev/null) || {
+    uv --no-config python install --managed-python 3.12 >&2 || fail "uv could not install Python 3.12"
+    PY=$(uv --no-config python find --managed-python 3.12) || fail "uv cannot find its Python 3.12"
+  }
+fi
+shim=$(mktemp -d)
+ln -s "$PY" "$shim/python3"
+PATH="$shim:$PATH"; export PATH
+
+# The notqed kit's own checks (content/lean/notqed). The corpus compiles every case with lean (about 40 s), so it runs in the background
+# beside the other checks and is waited for at the end; without lean it is skipped, never failed. A watchdog kills the job's whole process
+# group (lean and lake children too) after Z0_CHECK_LEAN_TIMEOUT seconds (default 600): a lean that never returns must not hang bin/check.
+# Each job gets its own process group (its pid is the group id) from python's os.setpgrp, not from `set -m`: dash without a tty (CI, Debian
+# /bin/sh) has no job control. `own` is always called with `&`: its exec makes the background subshell the python process, so `$!` is the group id.
+# tools/test-check-lean tests this under sh, bash and dash.
+own() { exec python3 -c 'import os,sys; os.setpgrp(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"; }
+corpus=content/lean/notqed/benchmarks/check-corpus.sh
+limit=${Z0_CHECK_LEAN_TIMEOUT:-600}
+case $limit in ''|*[!0-9]*) fail "Z0_CHECK_LEAN_TIMEOUT must be a whole number of seconds" ;; esac
+cpid=""; wpid=""; cout=$(mktemp)
+stop() { for p in "$cpid" "$wpid"; do [ -z "$p" ] || kill -s KILL -- "-$p" 2>/dev/null || kill -s KILL "$p" 2>/dev/null || true; done; }
+trap 'stop; rm -rf "$shim"; rm -f "$cout" "$cout.timeout"' EXIT
+trap 'exit 1' INT TERM HUP
+if [ -f "$corpus" ]; then
+  if command -v lean >/dev/null 2>&1; then
+    own "$corpus" >"$cout" 2>&1 & cpid=$!
+    own sh -c 'sleep "$1"; : >"$2"; kill -s KILL -- "-$3"' sh "$limit" "$cout.timeout" "$cpid" >/dev/null 2>&1 & wpid=$!
+  else echo "skipped (no lean): $corpus"; fi
+fi
+
+# Z0_DEEP=1: the one node test that runs every full hook --test of the real content through the installer's --deep (a deep failure for a compliant user turns the gate red)
+if ls test/*.test.mjs >/dev/null 2>&1; then
+  Z0_DEEP=1 node --test test/*.test.mjs || fail "node --test test/*.test.mjs"
+fi
+
+for h in content/hooks/*.py; do
+  [ -e "$h" ] || continue
+  python3 -m py_compile "$h" || fail "py_compile $h"
+  python3 "$h" --test || fail "$h --test"
+done
+
+for b in content/bin/* content/git/* content/profiles/*/bin/*; do  # tools without an extension (bin tools, git hooks): run the ones that support --test
+  [ -f "$b" ] && grep -q -e '--test' "$b" || continue
+  python3 -I -B "$b" --test || fail "$b --test"  # the files start on the venv python when installed; here on the managed one (PATH shim above)
+done
+
+tools/lint-content --test || fail "tools/lint-content --test"
+tools/lint-content content || fail "tools/lint-content content"  # the words that ship; Z0_PRIVATE_WORDS (a word-list file kept outside this repo), when set by the caller, is read by it
+
+tools/make-public-clone --test || fail "tools/make-public-clone --test"
+tools/check-notqed --test || fail "tools/check-notqed --test"
+tools/check-notqed || fail "tools/check-notqed (the notqed licenses and NOTICE differ from tools/notqed.sha256)"
+[ ! -f content/lean/notqed/ledger/test.sh ] || content/lean/notqed/ledger/test.sh >/dev/null || fail "content/lean/notqed/ledger/test.sh"
+
+if [ -n "$cpid" ]; then
+  rc=0; wait "$cpid" || rc=$?
+  kill -s KILL -- "-$wpid" 2>/dev/null || true; wait "$wpid" 2>/dev/null || true; cpid=""; wpid=""
+  [ ! -e "$cout.timeout" ] || fail "lean corpus timed out after ${limit}s"
+  if [ "$rc" -eq 0 ]; then tail -n 1 "$cout"
+  else { if grep -q '^error' "$cout"; then grep '^error' "$cout" | head -n 20; else tail -n 5 "$cout"; fi; } >&2; fail "$corpus"; fi
+fi
+
+echo "check ok"

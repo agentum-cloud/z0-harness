@@ -1,0 +1,138 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""import-layers [FILE | -] [--config _z0-docs/profile.json] [--top N] [--tests]: layer violations and import cycles of a Go module.
+
+Reads `go list -json ./...` (a file, `-` for stdin, or no argument: runs go here). A node is a package folded to `grain` path segments
+(_z0-docs/profile.json). `layers` lists them top first; a node may import its own layer and the layers below, never one above. Prints the
+violations first (widest jump first, with one real import as evidence), then the import cycles, then a one-line summary. Exit 1 when it
+found a violation or a cycle (so a gate can run it), 2 on bad input or when it would judge nothing (a profile with an empty or wrong `module`,
+`layers` of which no entry matches a package), 0 clean (`layers: []` is clean for layers and says so). A layer rule is a test, not a document: the template
+layers_test.go.tmpl is the enforced form; this tool is the quick look. Python 3.12+, stdlib only. `--test` runs on a fixture module.
+"""
+import importlib.util
+import os
+import sys
+
+
+def _lib():
+    sys.dont_write_bytecode = True  # the library next to the tool leaves no .pyc in the project
+    try:
+        spec = importlib.util.spec_from_file_location("_golist", os.path.join(os.path.dirname(os.path.realpath(__file__)), "_golist.py"))
+        m = importlib.util.module_from_spec(spec)
+        sys.modules["_golist"] = m
+        spec.loader.exec_module(m)
+        return m
+    except Exception as e:
+        sys.stderr.write("%s: cannot load _golist.py: %s\n" % (os.path.basename(__file__), type(e).__name__))
+        sys.exit(2)
+
+
+G = _lib()
+
+
+def render(g, cfg, top):
+    layers = cfg["layers"]
+    # a gate must not pass when it judged nothing (the same refusals as layers_test.go.tmpl)
+    if cfg.get("file") and not cfg["module"]:
+        raise G.Fail("nothing judged: module is empty in the profile: set it to the module line of go.mod")
+    if layers and all(G.layer_of(n, layers) is None for n, v in g.nodes.items() if v["pkgs"]):
+        raise G.Fail("nothing judged: no entry of layers matches a package of module %s (an entry is a node at the configured grain, or a path prefix of nodes)" % g.module)
+    viol, cyc = G.layer_violations(g, layers), g.cycles()
+    L = []
+    if viol:
+        L.append("LAYER VIOLATIONS (%d): a lower layer imports a higher one" % len(viol))
+        for a, b, la, lb in viol[:top]:
+            L.append("  %s (layer %d) -> %s (layer %d): %s" % (a, la + 1, b, lb + 1, g.short((a, b))))
+        if len(viol) > top:
+            L.append("  ... %d more" % (len(viol) - top))
+    if cyc:
+        L.append("IMPORT CYCLES (%d): nodes that import each other in a ring" % len(cyc))
+        for c in cyc[:top]:
+            L.append("  %s" % " <-> ".join(c))
+        if len(cyc) > top:
+            L.append("  ... %d more" % (len(cyc) - top))
+    nedges = sum(len(v) for v in g.edges.values())
+    L.append("import-layers: %d nodes, %d edges, %d layers, %d violations, %d cycles" % (len(g.nodes), nedges, len(layers), len(viol), len(cyc)))
+    if not layers:
+        L.append("no layers in _z0-docs/profile.json: only cycles are checked")
+    free = [n for n in sorted(g.nodes) if G.layer_of(n, layers) is None]
+    if layers and free:
+        L.append("in no layer, not judged (%d): %s%s" % (len(free), ", ".join(free[:5]), ", ..." if len(free) > 5 else ""))
+    return L, 1 if viol or cyc else 0
+
+
+def _test():
+    import json
+    import tempfile
+    me = os.path.abspath(__file__)
+
+    def checks(rc, out, err):
+        ls = out.splitlines()
+        assert rc == 1 and err == "", (rc, err)
+        assert ls[0] == "LAYER VIOLATIONS (1): a lower layer imports a higher one", out
+        assert ls[1] == "  internal/util (layer 4) -> internal/app (layer 2): internal/util/log imports internal/app/api", ls[1]
+        assert ls[2] == "IMPORT CYCLES (1): nodes that import each other in a ring" and ls[3] == "  internal/cache <-> internal/store", ls[2:4]
+        assert ls[4] == "import-layers: 7 nodes, 10 edges, 4 layers, 1 violations, 1 cycles" and len(ls) == 5, out
+    G.tool_test("import-layers", me, [], checks)
+
+    with tempfile.TemporaryDirectory() as d:
+        f, cp = os.path.join(d, "l.json"), os.path.join(d, "p.json")
+
+        def go(pkgs, cfg, *extra):
+            open(f, "w").write(G.fixture_text() if pkgs is None else G.fixture_text_of(pkgs))
+            json.dump(cfg, open(cp, "w"))
+            return G.run_tool(me, [f, "--config", cp] + list(extra))
+
+        # no layers: the cycle is still found, exit 1, and the tool says layers are missing
+        rc, out, _ = go(None, dict(G.FIXTURE_CONFIG, layers=[]))
+        assert rc == 1 and "LAYER VIOLATIONS" not in out and "IMPORT CYCLES (1)" in out and "only cycles are checked" in out, out
+        # a clean module: exit 0; nodes outside every layer are named, not judged
+        clean = {"cmd/tool": (["internal/app/api"], 1), "internal/app/api": (["internal/util/log"], 1), "internal/util/log": ([], 1), "extra/x": (["cmd/tool"], 1)}
+        rc, out, _ = go(clean, G.FIXTURE_CONFIG)
+        assert rc == 0 and out.splitlines() == ["import-layers: 4 nodes, 3 edges, 4 layers, 0 violations, 0 cycles", "in no layer, not judged (1): extra/x"], out
+        # never a pass that judged nothing: empty module, wrong module, no layer entry that matches (also an entry deeper than the grain)
+        for cfg, words in ((dict(G.FIXTURE_CONFIG, module=""), ("module is empty",)),
+                           ({k: v for k, v in G.FIXTURE_CONFIG.items() if k != "module"}, ("module is empty",)),
+                           (dict(G.FIXTURE_CONFIG, module="example.com/renamed"), ("example.com/renamed", "go list reports module " + G.MOD)),
+                           (dict(G.FIXTURE_CONFIG, layers=[["nope"], ["internal/ap"]]), ("no entry of layers",)),
+                           (dict(G.FIXTURE_CONFIG, layers=[["internal/app/api"], ["internal/util/log"]]), ("no entry of layers",)),
+                           (dict(G.FIXTURE_CONFIG, layers=[[]]), ("no entry of layers",))):
+            rc, out, err = go(clean, cfg)
+            assert rc == 2 and out == "" and err.count("\n") == 1 and all(w in err for w in words), (cfg, rc, out, err)
+        # an entry that matches only an imported package that is not listed judges nothing
+        rc, out, err = go(dict(clean, **{"cmd/tool": (["gone/x"], 1)}), dict(G.FIXTURE_CONFIG, layers=[["gone"]]))
+        assert rc == 2 and "no entry of layers" in err, (rc, out, err)
+        # one matching entry is enough to judge
+        rc, out, _ = go(clean, dict(G.FIXTURE_CONFIG, layers=[["nope"], ["internal/app"]]))
+        assert rc == 0, out
+        # without a profile file only cycles are checked, and the report says so
+        open(f, "w").write(G.fixture_text_of(clean))
+        rc, out, err = G.run_tool(me, [f, "--config", os.path.join(d, "absent.json")])
+        assert rc == 0 and "only cycles are checked" in out, (rc, out, err)
+        # the same layer may import itself (store <-> cache is a cycle but no violation)
+        both = dict(clean, **{"internal/store/a": (["internal/cache/b"], 1), "internal/cache/b": (["internal/store/a"], 1)})
+        rc, out, _ = go(both, G.FIXTURE_CONFIG)
+        assert rc == 1 and "LAYER VIOLATIONS" not in out and "IMPORT CYCLES (1)" in out, out
+        # the longest entry wins: `internal/app/api` is its own top layer above `internal/app`
+        deep = {"internal/app/api": (["internal/app/dep"], 1), "internal/app/dep": (["internal/app/api"], 1)}
+        rc, out, _ = go(deep, dict(G.FIXTURE_CONFIG, grain=3, layers=[["internal/app/api"], ["internal/app"]]))
+        assert "  internal/app/dep (layer 2) -> internal/app/api (layer 1): " in out and "api (layer 1) -> internal/app/dep" not in out, out
+        # --top bounds each list
+        many = {"u%d/x" % i: (["a/x"], 1) for i in range(5)}
+        many["a/x"] = ([], 1)
+        lay = [["u0", "u1", "u2", "u3", "u4"], ["a"]]
+        rc, out, _ = go(many, dict(G.FIXTURE_CONFIG, grain=1, layers=lay))
+        assert rc == 0, out
+        rc, out, _ = go(many, dict(G.FIXTURE_CONFIG, grain=1, layers=lay[::-1]), "--top", "2")
+        assert rc == 1 and out.count("(layer 2) -> a (layer 1)") == 2 and "  ... 3 more" in out and "VIOLATIONS (5)" in out, out
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    else:
+        sys.exit(G.main("import-layers", sys.argv[1:], render))

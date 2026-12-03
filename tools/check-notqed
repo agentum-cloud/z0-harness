@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""check-notqed [<notqed-dir>] | --test
+
+Product-repo tool (never installed). Guards the legal files of the imported notqed kit (content/lean/notqed): LICENSE, NOTICE and
+every file under licenses/ must be exactly the ones recorded in tools/notqed.sha256 (sha256 and path, one per line): none missing,
+none changed, none extra. Prints `check-notqed ok (N files)` and exits 0, else one line per problem and exit 1. Python 3.12+, stdlib only.
+Re-record after a deliberate change: `tools/check-notqed --record`.
+"""
+import hashlib
+import os
+import re
+import stat
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT = os.path.join(HERE, "..", "content", "lean", "notqed")
+RECORD = os.path.join(HERE, "notqed.sha256")
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def clean(s):
+    return CTRL.sub("?", str(s))
+
+
+def digest(path):
+    """sha256 hex of a regular file (symlinks are not followed), or None."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def actual(root):
+    """{relative path: sha256 or None} for LICENSE, NOTICE and everything under licenses/ (any entry that is not a regular file maps to None)."""
+    out = {}
+    for rel in ("LICENSE", "NOTICE"):
+        out[rel] = digest(os.path.join(root, rel))
+    for dp, dn, fn in os.walk(os.path.join(root, "licenses")):
+        dn.sort()
+        for d in dn:
+            if os.path.islink(os.path.join(dp, d)):
+                out[os.path.relpath(os.path.join(dp, d), root).replace(os.sep, "/")] = None
+        for f in fn:
+            p = os.path.join(dp, f)
+            out[os.path.relpath(p, root).replace(os.sep, "/")] = digest(p)
+    return out
+
+
+def recorded(record):
+    out = {}
+    with open(record, encoding="utf-8") as f:
+        for ln in f:
+            m = re.match(r"([0-9a-f]{64})  (\S+)$", ln.rstrip("\n"))
+            if m:
+                out[m.group(2)] = m.group(1)
+    return out
+
+
+def problems(root, record):
+    try:
+        want = recorded(record)
+    except OSError:
+        return ["record %s: unreadable" % clean(record)]
+    if not want:
+        return ["record %s: empty" % clean(record)]
+    have = actual(root)
+    out = []
+    for rel in sorted(want):
+        if have.get(rel) is None:
+            out.append("%s: missing" % clean(rel))
+        elif have[rel] != want[rel]:
+            out.append("%s: changed" % clean(rel))
+    for rel in sorted(set(have) - set(want)):
+        out.append("%s: not recorded" % clean(rel))
+    return out
+
+
+def test():
+    import shutil
+    ok = True
+
+    def expect(label, root, want_bad):
+        nonlocal ok
+        bad = problems(root, os.path.join(root, "rec"))
+        if bool(bad) != want_bad:
+            ok = False
+            print("test FAILED: " + label + " " + clean(bad))
+
+    with tempfile.TemporaryDirectory() as t:
+        def fresh(name):
+            r = os.path.join(t, name)
+            os.makedirs(os.path.join(r, "licenses", "a"))
+            for rel, body in (("LICENSE", "l"), ("NOTICE", "n"), ("licenses/a/LICENSE", "x"), ("licenses/a/NOTICE", "y")):
+                with open(os.path.join(r, rel), "w") as f:
+                    f.write(body)
+            with open(os.path.join(r, "rec"), "w") as f:
+                for rel, h in sorted(actual(r).items()):
+                    f.write("%s  %s\n" % (h, rel))
+            return r
+
+        expect("clean tree", fresh("clean"), False)
+        r = fresh("gone"); os.remove(os.path.join(r, "licenses", "a", "LICENSE")); expect("deleted license", r, True)
+        r = fresh("dir"); shutil.rmtree(os.path.join(r, "licenses", "a")); expect("deleted folder", r, True)
+        r = fresh("edit"); open(os.path.join(r, "NOTICE"), "a").write("z"); expect("edited NOTICE", r, True)
+        r = fresh("extra"); open(os.path.join(r, "licenses", "b"), "w").write("q"); expect("extra file", r, True)
+        r = fresh("link"); os.remove(os.path.join(r, "LICENSE")); os.symlink("NOTICE", os.path.join(r, "LICENSE")); expect("symlink for LICENSE", r, True)
+        r = fresh("empty"); open(os.path.join(r, "rec"), "w").close(); expect("empty record", r, True)
+    print("check-notqed --test ok" if ok else "check-notqed --test FAILED")
+    return 0 if ok else 1
+
+
+def main(argv):
+    if argv == ["--test"]:
+        return test()
+    if argv == ["--record"]:
+        with open(RECORD, "w", encoding="utf-8") as f:
+            for rel, h in sorted(actual(DEFAULT).items()):
+                if h is None:
+                    print("cannot record %s" % clean(rel))
+                    return 1
+                f.write("%s  %s\n" % (h, rel))
+        return 0
+    root = argv[0] if argv else DEFAULT
+    bad = problems(root, RECORD)
+    for b in bad:
+        print("check-notqed: " + b)
+    if bad:
+        return 1
+    print("check-notqed ok (%d files)" % len(recorded(RECORD)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

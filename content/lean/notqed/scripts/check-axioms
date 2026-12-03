@@ -1,0 +1,12 @@
+#!/bin/sh
+# Fails if any theorem under the given name roots rests on an axiom other than propext, Classical.choice and Quot.sound.
+# usage (from the Lake project root): scripts/check-axioms <RootModule> [<NameRoot>[,<NameRoot>...]]
+#   RootModule: a module that imports everything to audit (for example MyLib)
+#   NameRoot:   first component of the theorem names to audit; defaults to RootModule
+set -e
+[ -n "${1:-}" ] || { echo "usage: check-axioms <RootModule> [<NameRoot>,...]" >&2; exit 2; }
+root=$1; names=${2:-$1}
+dir=$(cd "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+{ printf 'import Lean\nimport %s\n' "$root"; cat "$dir/CheckAxioms.body.lean"; } > "$tmp/CheckAxioms.lean"
+AUDIT_ROOTS=$names lake env lean "$tmp/CheckAxioms.lean"

@@ -1,0 +1,1215 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""pre-push: a real git hook (install as .git/hooks/pre-push, mode 755). Python 3.12+, stdlib only. `pre-push --test` runs on fixtures.
+
+Refuses a push (exit 1, reason on stderr) when it would publish a story branch that has an open finding, or the default branch while
+ANY story has one. git itself calls the hook with `<remote> <url>` as arguments and one line per updated ref on stdin,
+`<local ref> <local sha> <remote ref> <remote sha>`, so the refs are the real ones however the command was typed (`story/9:x`,
+`HEAD:refs/heads/story/9`, `+story/9`, `--all`, `--mirror`, an alias, `rebase -x`): there is no shell text to parse.
+
+Formats (story 12 documents them for users)
+- _z0-docs/stories/<id>/findings.md: a finding starts at column 0 with `#<N>` (N decimal), e.g. `#3 high, file:line, text`.
+  `##` headings and indented lines are not findings. A finding stays open until acknowledged. The same `#N` twice (also `#03` and
+  `#3`) makes the file malformed and the push is refused with `duplicate finding #N: numbers are never reused across rounds`:
+  numbers are never reused, so an old `ack #1` cannot close a new `#1`.
+- _z0-docs/stories/<id>/acks.md: a whole line `ack #<N> <sha>` (7 to 40 hex digits) or `ack #<N> wontfix: <reason of at least 3 words>`.
+  Anything else (a short sha, two words, text after the sha, an indent) is malformed and does not count.
+- <id> is [A-Za-z0-9][A-Za-z0-9._-]*, never "." or "..".
+- .z0-harness/config.json (all keys optional): story_branch (default "story/{id}"), default_branch (default "main"), gate.
+
+Rules
+- A ref counts by its local OR its remote name; a local `HEAD` is resolved to the branch it names. Only refs/heads/ names count:
+  tags and every other branch are allowed, and so is a story/<x> with no _z0-docs/stories/<x> folder.
+  A story id matches exactly: story 9 is not story 19. The refusal text starts with `z0-harness pre-push: refused`.
+- COMMIT check, so the story's commits cannot go out under another name (`git push origin <sha>:refs/heads/foo`, a stacked branch, a
+  detached HEAD): for every pushed non-delete local sha and every story with an open finding whose branch (the story_branch pattern,
+  refs/heads/) exists locally, the push is refused when that branch's tip is the pushed commit or an ancestor of it
+  (`git merge-base --is-ancestor <tip> <sha>`). Only the BASE commits being contained does not refuse: a feature branch cut from main
+  is allowed. A story whose tip is already in what the remote is known to have, publishes nothing story-specific and is skipped (a branch
+  just cut from main; a merged story that later got a finding): "known" is the REMOTE-TRACKING ref refs/remotes/<remote>/<default_branch>
+  (<remote> is the first argument git passes; it is a local ref, last updated by `git fetch` or a push, and an agent can move it, so
+  keep it fetched) or the remote's current sha of the pushed ref. The LOCAL default branch is never trusted. When that ref does not
+  exist (never fetched, or a push by URL: `git push <url>` has no tracking ref, use a named remote) nothing is skipped and the push is
+  refused with the hint to run `git fetch <name>`. A sha git cannot compare (unknown object; a tag on a tree or a blob) refuses.
+  NOT caught (residuals): a PREFIX of the story's commits under another name (`story/9~1:refs/heads/foo`); a rewritten copy of the
+  story (cherry-pick, rebase or amend) under another name; a story whose branch is not local (only refs/remotes/); a local
+  `git clone` of the repository, which has no hook at all (the installer's job).
+- Deletes (local sha all zeros) are allowed. Pushing a bare commit id as the source (`<sha>:refs/heads/x`) is judged by the
+  remote name only: the local name is a hash.
+- The files are read from the MAIN worktree (the parent of `git rev-parse --git-common-dir`), never from the current directory, so a
+  story worktree cannot hide a finding by carrying its own acks.md. The hook is shared by all linked worktrees.
+- Fails CLOSED: any internal error (not a repository, unreadable or invalid file, bad config, bad input) refuses, with the reason.
+  A file that is a symbolic link, a FIFO, a device or over 1 MB counts as unreadable, and so does a findings.md or acks.md that is not
+  UTF-8 text (UTF-16, a NUL byte): it is malformed, never "zero findings". A `wontfix:` reason is printable text of 3 words or more.
+  Only `rev-parse` and `merge-base --is-ancestor` are run, in a clean environment that cannot reach a transport (no lazy fetch in a
+  partial clone, so no core.sshCommand or uploadpack of the repository runs). A repository of another user (dubious ownership; the
+  user's safe.directory is deliberately not read) is refused with that cause named.
+- Only a plainly NORMAL layout is supported in v0.1 (see main_worktree below for the exact test): the common git dir is named `.git`, is
+  not configured as bare, has an index file and its work tree is its parent, from the main checkout and from every linked worktree.
+  Any other layout (bare repository, submodule, `--separate-git-dir`, a bare repository cloned to x/.git, `core.worktree` elsewhere,
+  anything undecidable, a failed probe) is refused for EVERY push, with the layout named and "this layout is not supported by the push
+  gate in v0.1: ask the owner". A repository with no index file (a fresh init, a clone made without a checkout) gets one message and no
+  command: the gate cannot check it, the user populates the work tree and the index in the main checkout by hand (that can overwrite files
+  git ignores), then retries; the gate runs nothing for the user. Nothing names the main worktree by
+  hand. `--no-verify` is NOT the way out. Config ALONE can only make a repository odd; config PLUS a forged index file (`core.bare=false`
+  and `touch .git/index` in a bare clone) can make a bare layout look normal, and so can a `.git` moved away or linked by hand with a
+  worktree added: deliberate acts inside .git with the power of `--no-verify` (denied by story 5). NOT caught: a linked worktree of a
+  `--separate-git-dir` repository whose git dir is itself named `.git` and has no core.worktree.
+Design limit, plainly: the gate reads findings.md and acks.md from the work tree on disk, so deleting or editing them on purpose defeats it
+(so does a checkout that leaves them missing). It stops the habit of an honest agent; it is not a sandbox. `.git/info/grafts` is not
+covered by GIT_NO_REPLACE_OBJECTS (informational: a graft or a cherry-pick can hide the "contains the tip" check).
+"""
+# --- shared block: identical in gate, merge-check and pre-push (each --test compares it with content/git/pre-push when run from the repo) ---
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+DOCS = "_z0-docs"  # the folder of the process records (one constant; the name of the folder is not a setting)
+
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a story id; fullmatch only; never "." or ".."
+DEFAULTS = {"story_branch": "story/{id}", "default_branch": "main", "gate": "make check"}
+MAX = 1 << 20  # no file read here is larger than 1 MB
+_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069]")  # C0, DEL, C1 (incl. ESC), line separators, bidi marks
+
+
+def clean(x, n=200):
+    """Text for a terminal or a tool result: control characters become spaces, runs of blanks one, at most n characters."""
+    return " ".join(_CTRL.sub(" ", str(x)).split())[:n]
+
+
+class Dubious(ValueError):
+    pass
+
+
+def git(args, cwd=None):
+    """(exit code, stdout) of a git command that cannot run a program named by the repository: a fresh environment (no caller GIT_*
+    except GIT_DIR and GIT_COMMON_DIR, no user or system config), core.fsmonitor and core.hooksPath switched off. Callers use only
+    rev-parse and `merge-base --is-ancestor` here: never status, diff, add, commit or checkout (filters, textconv and fsmonitor run
+    programs). No call may reach a transport: GIT_NO_LAZY_FETCH stops the fetch of a missing object in a partial clone (that fetch runs
+    core.sshCommand, remote.<name>.uploadpack, a remote helper); GIT_ALLOW_PROTOCOL (a name that is no protocol) refuses every transport that
+    is tried anyway, on old gits too, whatever protocol.<name>.allow the repository sets; protocol.allow=never is a second line. No
+    replace refs: a `git replace` must not change what is-ancestor says.
+    Dubious ownership (a repository of another user, the global safe.directory is not read) raises Dubious, never a silent "no repository"."""
+    env = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": "z0-harness-none"}
+    for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_TEST_ASSUME_DIFFERENT_OWNER"):  # the last one only makes git stricter (tests)
+        if k in os.environ:
+            env[k] = os.environ[k]
+    r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                       "-c", "protocol.allow=never"] + list(args), cwd=cwd, env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if r.returncode == 128 and b"dubious ownership" in r.stderr:
+        raise Dubious("git refused this repository (dubious ownership: add it to your global safe.directory yourself)")
+    return r.returncode, r.stdout.decode("utf-8", "replace")
+
+
+class Unsupported(ValueError):
+    pass
+
+
+def main_worktree(cwd=None):
+    """The main worktree of the repository around cwd, when it can be told; else Unsupported (a ValueError).
+    NORMAL = the common git dir (git resolves links) is named `.git`, is not configured as bare, has an index file (a bare clone has none),
+    and its work tree is its parent: `git --git-dir=<it> rev-parse --show-toplevel` run in the parent says the parent (so a repo-local
+    core.worktree that moves the work tree away makes it odd, from the main checkout AND from every linked worktree), and in the main checkout
+    the toplevel git finds is that parent too (--separate-git-dir). Everything else (bare, submodule, --separate-git-dir, a failed probe) is
+    unsupported in v0.1: pre-push refuses, merge-check exits 1, gate prints no ok line. No file or setting names the main worktree by hand.
+    Rule about config, exactly: config ALONE can only move a repository from normal to odd (core.bare=true, core.worktree elsewhere). Config
+    PLUS a forged index file can make a bare layout look normal (`core.bare=false` and `touch .git/index` in a bare clone): two deliberate
+    writes inside .git, the same power as `git push --no-verify` (denied by story 5) or deleting the hook; either one alone is still refused.
+    Also NOT caught, deliberate: a `.git` moved away or linked by hand (a `gitdir:` file or a symlink) with a worktree added and the push
+    made from there. core.worktree is checked in the REPOSITORY's own config only (the user's global config is not read, by design): one set
+    only there, on a `store/.git` layout, is not caught, nor is a push from the git dir's parent."""
+    rc, out = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd)
+    d = out.rstrip("\n")
+    if rc != 0 or not os.path.isabs(d):
+        raise ValueError("not inside a git repository")
+    top = os.path.dirname(d)
+    noindex = False
+    if os.path.basename(d) != ".git":
+        why = "the git dir is not named .git"
+    elif git(["--git-dir=" + d, "rev-parse", "--is-bare-repository"], top)[1].strip() != "false":
+        why = "the repository is configured as bare"
+    elif not os.path.isfile(os.path.join(d, "index")):
+        why, noindex = "no index file", True
+    elif os.path.realpath(git(["--git-dir=" + d, "rev-parse", "--show-toplevel"], top)[1].rstrip("\n")) != os.path.realpath(top):
+        why = "the work tree is not the parent of the git dir (core.worktree?)"
+    elif os.path.realpath(git(["rev-parse", "--absolute-git-dir"], cwd)[1].rstrip("\n")) == os.path.realpath(d):
+        rc, t = git(["rev-parse", "--show-toplevel"], cwd)  # in the main checkout the toplevel git finds must be the parent too
+        why = None if rc == 0 and os.path.realpath(t.rstrip("\n")) == os.path.realpath(top) else "the work tree is not the parent of the git dir"
+    else:
+        why = None  # a linked worktree whose common git dir is that normal .git
+    if why is None:
+        return top
+    if noindex:
+        raise Unsupported("this repository has no index file (a fresh git init before the first git add, or clone --no-checkout), so the push "
+                          "gate cannot check it. Populate the work tree and the index yourself in the main checkout (for example a normal "
+                          "checkout of your branch; this can overwrite files that git ignores, so save local work first), then retry. "
+                          "This gate runs no command for you.")
+    if git(["rev-parse", "--show-superproject-working-tree"], cwd)[1].strip():
+        layout = "a submodule"
+    elif git(["rev-parse", "--is-bare-repository"], cwd)[1].strip() == "true":
+        layout = "a bare repository"
+    elif os.path.realpath(git(["rev-parse", "--absolute-git-dir"], cwd)[1].rstrip("\n")) == os.path.realpath(d):
+        layout = "a repository with a separate git dir (--separate-git-dir)"
+    else:
+        layout = "a linked worktree of a bare repository or of a repository with a separate git dir"
+    raise Unsupported("layout: %s (%s; git dir %s); this layout is not supported by the push gate in v0.1: ask the owner of the repository"
+                      % (layout, why, clean(d)))
+
+
+def read_rel(root, *parts):
+    """Bytes of root/p1/.../pn, or None when a part does not exist. ValueError when a part is a symbolic link, the file is not a
+    regular file (FIFO, device) or is over 1 MB. Opens with O_NOFOLLOW|O_NONBLOCK and checks with fstat, so a cloned repo cannot
+    make us hang (FIFO) or read from elsewhere (a link to /dev/zero or to a file outside)."""
+    fds = []
+    try:
+        fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        try:
+            for p in parts[:-1]:
+                fds.append(os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+            fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise ValueError("cannot read %s (%s)" % (clean("/".join(parts)), e.strerror))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            raise ValueError("%s is not a regular file" % clean("/".join(parts)))
+        chunks, n = [], 0
+        while n <= MAX:
+            b = os.read(fds[-1], MAX + 1 - n)
+            if not b:
+                break
+            chunks.append(b)
+            n += len(b)
+        if n > MAX:
+            raise ValueError("%s is over 1 MB" % clean("/".join(parts)))
+        return b"".join(chunks)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def config(root, key):
+    """Value of `key` in root/.z0-harness/config.json (read like _hook.config: never followed, never blocking, 1 MB at most), or its
+    default when the file or the key is missing. A gate must not guess: a file that is not a JSON object, or a value of the wrong
+    kind, is a ValueError, not a default. story_branch: a string with `{id}` once. default_branch: a string. gate: a non-empty string."""
+    raw = read_rel(root, ".z0-harness", "config.json")
+    data = {}
+    if raw is not None:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("config.json is not a JSON object")
+    v = data[key] if key in data else DEFAULTS[key]
+    if not isinstance(v, str) or not v.strip() or "\x00" in v:
+        raise ValueError("config %s must be a non-empty string" % key)
+    if key == "gate":
+        if len(v) > 4096:
+            raise ValueError("config gate is over 4096 characters")
+    elif len(v) > 200 or _CTRL.search(v) or (key == "story_branch" and v.count("{id}") != 1):
+        raise ValueError("config %s is not a valid %s" % (key, "pattern with {id} once" if key == "story_branch" else "branch name"))
+    return v
+def _num(s):
+    return s.lstrip("0") or "0"  # #03 and #3 are the same finding
+
+
+def _lines(raw):
+    """Lines of a findings or acks file. Not UTF-8 text (UTF-16, binary: a NUL byte) is a ValueError, never zero findings."""
+    try:
+        if b"\x00" in raw:
+            raise UnicodeDecodeError("utf-8", b"", 0, 1, "NUL")
+        return raw.decode("utf-8").lstrip("\ufeff").split("\n")
+    except UnicodeDecodeError:
+        raise ValueError("not UTF-8 text without NUL bytes (UTF-16?): malformed")
+
+
+def parse_findings(raw):
+    """[(N, line)] of the findings in findings.md: a finding starts at column 0 with `#<digits>`. The same N twice (#3 and #03 too) is
+    a ValueError: numbers are never reused, so an old ack of #1 cannot close a new #1."""
+    out = {}
+    for ln in _lines(raw):
+        m = re.match(r"#([0-9]+)", ln)
+        if m:
+            n = _num(m.group(1))
+            if n in out:
+                raise ValueError("duplicate finding #%s: numbers are never reused across rounds" % n)
+            out[n] = ln.rstrip()
+    return list(out.items())
+
+
+def parse_acks(raw):
+    """Set of N acknowledged in acks.md: a whole line `ack #N <sha>` (7 to 40 hex digits) or `ack #N wontfix: <at least 3 words>`."""
+    done = set()
+    for ln in _lines(raw):
+        ln = ln.rstrip()
+        m = re.fullmatch(r"ack #([0-9]+) ([0-9a-fA-F]{7,40})", ln)
+        w = re.fullmatch(r"ack #([0-9]+) wontfix: (.*)", ln)
+        if m or (w and not _CTRL.search(w.group(2)) and len(w.group(2).split()) >= 3):  # printable text, at least 3 words
+            done.add(_num((m or w).group(1)))
+    return done
+
+
+def open_findings(root, sid):
+    """[(N, line)] of the findings of story sid with no valid ack ([] when it has no findings.md). ValueError when a file cannot be read."""
+    raw = read_rel(root, DOCS, "stories", sid, "findings.md")
+    if raw is None:
+        return []
+    acks = read_rel(root, DOCS, "stories", sid, "acks.md")
+    done = parse_acks(acks) if acks is not None else set()
+    return [(n, ln) for n, ln in parse_findings(raw) if n not in done]
+
+
+def list_stories(root):
+    """Ids of the folders under _z0-docs/stories/ of root: names that are valid ids and not plain files. ValueError if _z0-docs or
+    stories is a link or not a directory."""
+    try:
+        fd = os.open(os.path.join(root, DOCS), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise ValueError("cannot read %s (%s)" % (DOCS, e.strerror))
+    try:
+        try:
+            fd2 = os.open("stories", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            raise ValueError("cannot read _z0-docs/stories (%s)" % e.strerror)
+        try:
+            names = sorted(n for n in os.listdir(fd2) if ID.fullmatch(n))
+            return [n for n in names if not stat.S_ISREG(os.stat(n, dir_fd=fd2, follow_symlinks=False).st_mode)]
+        finally:
+            os.close(fd2)
+    finally:
+        os.close(fd)
+# --- end of shared block ---
+
+
+def head_ref():
+    rc, out = git(["rev-parse", "--symbolic-full-name", "HEAD"])
+    if rc != 0:
+        raise ValueError("cannot resolve HEAD")
+    return out.strip()
+
+
+def check(root, lines, head=head_ref, remote="", url=""):
+    """The list of reasons to refuse a push described by git's stdin `lines` (empty = allow)."""
+    default = config(root, "default_branch")
+    pre, post = config(root, "story_branch").split("{id}")
+    ids, whole, shas = set(), False, set()
+    for ln in lines:
+        f = ln.split(" ")
+        if len(f) != 4 or not all(re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", x) for x in (f[1], f[3])):
+            raise ValueError("unexpected line from git: %s" % clean(ln))
+        if re.fullmatch("0+", f[1]):
+            continue  # a delete
+        shas.add(f[1])
+        for ref in (f[0], f[2]):
+            if ref == "HEAD":
+                ref = head()
+            if not ref.startswith("refs/heads/"):
+                continue
+            b = ref[len("refs/heads/"):]
+            whole = whole or b == default
+            sid = b[len(pre):len(b) - len(post)]
+            if b.startswith(pre) and b.endswith(post) and len(b) > len(pre) + len(post) and ID.fullmatch(sid):
+                ids.add(sid)
+    if whole:
+        ids = set(list_stories(root))  # the default branch carries every story
+    why, seen, listed = [], {}, set()
+    pairs = sorted(set((f[1], f[3]) for f in (ln.split(" ") for ln in lines) if not re.fullmatch("0+", f[1])))
+
+    def story_open(sid):  # [(N, line)] or the reason it cannot be read, once per story
+        if sid not in seen:
+            try:
+                seen[sid] = open_findings(root, sid)
+            except ValueError as e:
+                seen[sid] = str(e)
+        return seen[sid]
+
+    def add(sid, extra=""):  # one line per finding, however many rules caught it
+        o = story_open(sid)
+        for base in (["story %s: %s" % (clean(sid), clean(o))] if isinstance(o, str) else ["story %s %s" % (clean(sid), clean(ln, 120)) for _, ln in o]):
+            if base not in listed:
+                listed.add(base)
+                why.append(base + extra)
+
+    for sid in sorted(ids):
+        add(sid)
+    rtracking = "refs/remotes/%s/%s" % (remote, default)  # what the remote was last seen to have; never the local default branch
+    rc, rtip = git(["rev-parse", "--verify", "-q", rtracking]) if shas else (1, "")
+    rtip = rtip.strip() if rc == 0 else ""
+    hint = "" if rtip else " (%s does not exist here: run `git fetch %s` so the base of the story is known)" % (clean(rtracking), clean(remote))
+    if not rtip and remote == url:
+        hint = " (a push by URL has no tracking ref and is refused: push through a named remote, `git remote add <name> <url>` and `git fetch <name>`)"
+    for sid in (list_stories(root) if shas else []):  # the COMMIT check: no story commit goes out under another name
+        o = story_open(sid)
+        if not isinstance(o, str) and not o:
+            continue  # nothing open: no need to look for its branch
+        rc, tip = git(["rev-parse", "--verify", "-q", "refs/heads/" + pre + sid + post])
+        if rc != 0:
+            continue  # no such branch here
+        tip = tip.strip()
+        if rtip and git(["merge-base", "--is-ancestor", tip, rtip])[0] == 0:
+            continue  # the remote already has the story tip: nothing story-specific can be published
+        for sha, rsha in pairs:
+            if not re.fullmatch("0+", rsha) and git(["merge-base", "--is-ancestor", tip, rsha])[0] == 0:
+                continue  # the remote already has it
+            rc, _ = git(["merge-base", "--is-ancestor", tip, sha])
+            if rc == 0:
+                add(sid, " (pushed commit %s contains the tip of %s)" % (sha[:12], clean(pre + sid + post)) + hint)
+                break
+            if rc != 1:
+                raise ValueError("cannot compare commit %s with the tip of %s" % (sha[:12], clean(pre + sid + post)))
+    return why
+
+
+def layout():
+    """`pre-push --layout`, run in a directory: ONE line, `normal <JSON string: the main worktree>` (exit 0) or `odd <JSON string: the reason>`
+    (exit 1), from the same main_worktree the push check uses, so the installer never has its own idea of what a supported layout is. The
+    path is printed UNCHANGED (json.dumps, ASCII escapes: two spaces, a tab, a quote or a newline in it can neither be altered nor break the
+    line nor reach a terminal raw); only the reason is cleaned, for display. No stdin, no push."""
+    try:
+        sys.stdout.write("normal %s\n" % json.dumps(main_worktree()))
+        return 0
+    except Exception as e:
+        sys.stdout.write("odd %s\n" % json.dumps(clean(e, 600)))
+        return 1
+
+
+def main():
+    try:
+        root = main_worktree()
+        raw = sys.stdin.buffer.read(MAX + 1)
+        if len(raw) > MAX:
+            raise ValueError("git sent over 1 MB of refs")
+        why = check(root, [x for x in raw.decode("utf-8", "replace").split("\n") if x], remote=sys.argv[1] if len(sys.argv) > 1 else "", url=sys.argv[2] if len(sys.argv) > 2 else None)
+    except Exception as e:
+        sys.stderr.write("z0-harness pre-push: refused, cannot check (%s: %s)%s\n" % (type(e).__name__, clean(e, 600),
+                                                                                 "; the push is refused to be safe" if isinstance(e, Dubious) else ""))
+        return 1
+    if why:
+        sys.stderr.write("z0-harness pre-push: refused, findings without acknowledgement:\n  %s\n"
+                         "Add `ack #N <sha>` or `ack #N wontfix: <reason of 3 words or more>` to _z0-docs/stories/<id>/acks.md of the main worktree (%s).\n"
+                         % ("\n  ".join(why), clean(root)))
+        return 1
+    return 0
+
+
+def _test():
+    """Fixtures only: temp repos and a bare temp remote, real `git push`; nothing of the live repo is read or changed."""
+    import shutil
+    me = os.path.abspath(__file__)
+
+    def hookcopy(gitdir):
+        """Lay this file as a git hook, byte for byte, as the installer does."""
+        os.makedirs(gitdir + "/hooks", exist_ok=True)
+        shutil.copy(me, gitdir + "/hooks/pre-push")
+        os.chmod(gitdir + "/hooks/pre-push", 0o755)
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
+    Z, S = "0" * 40, "1" * 40
+    NOIDX = ("this repository has no index file (a fresh git init before the first git add, or clone --no-checkout), "
+             "so the push gate cannot check it")
+
+    def run(args, cwd, inp=None, e=None, timeout=30):
+        return subprocess.run(args, cwd=cwd, input=inp, env=e or env, universal_newlines=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout)
+
+    def g(cwd, *a):
+        r = run(["git"] + list(a), cwd)
+        assert r.returncode == 0, (a, r.stderr)
+        return r.stdout.strip()
+
+    def put(path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    # ---- the format: findings, acks, config, ids (in process) ----
+    assert parse_findings(b"# Title\n## sub\n#1 high, a:1, x\n #2 indented\nfoo #3\n#03 three\n#x\n#\n") == \
+        [("1", "#1 high, a:1, x"), ("3", "#03 three")]
+    for dup in (b"#1 a\n#1 b\n", b"#1 a\n#2 b\n#01 c\n", b"#3 a\n\n#03 b\n", b"#10 a\n#2 b\n#10 c"):
+        try:
+            parse_findings(dup)
+        except ValueError as e:
+            assert "duplicate finding #" in str(e) and "numbers are never reused across rounds" in str(e), e
+        else:
+            raise AssertionError("a duplicate finding was accepted: %r" % dup)
+    assert [n for n, _ in parse_findings(b"#1 a\n#10 b\n#11 c\n")] == ["1", "10", "11"]  # 1, 10 and 11 are three findings
+    assert parse_findings(b"\xef\xbb\xbf#7 bom\r\n") == [("7", "#7 bom")] and parse_findings(b"") == []
+    good = [b"ack #1 deadbee", b"ack #1 " + b"a" * 40, b"ack #1 DEADBEE", b"ack #01 deadbee", b"ack #1 deadbee   ", b"ack #1 deadbee\r",
+            b"ack #1 wontfix: three words here", b"ack #1 wontfix: a b c", b"ack #1 wontfix:   spaced   out   words  ",
+            b"x\nack #1 1234567\n"]
+    bad = [b"", b"ack #1", b"ack #1 xyz", b"ack #1 abc12", b"ack #1 abcdef", b"ack #1 wontfix: two words", b"ack #1 wontfix:",
+           b"ack #1 wontfix: a b", b"ack #1 wontfix: deadbeef", b"ack #1 wontfix three words here", b"ack #2 deadbee",
+           b"ack #1 " + b"a" * 41, b"ack #1 deadbeeg", b" ack #1 deadbee", b"ack 1 deadbee", b"ack #1deadbee", b"ack #1 deadbee extra",
+           b"# ack #1 deadbee", b"ACK #1 deadbee", b"ack #1  deadbee", b"ack #a deadbee", b"ack #1 0x1234567", b"ack #1\tdeadbee"]
+    bad += [b"ack #1 wontfix: \x01 \x02 \x03", b"ack #1 wontfix: ab\tc d", b"ack #1 wontfix: a\x1b[0m b c", b"ack #1 wontfix: a\xc2\x9b b c",
+            b"ack #1 wontfix: a\xc2\x85 b c"]
+    for t in good:
+        assert parse_acks(t) == {"1"}, t
+    for t in bad:
+        assert "1" not in parse_acks(t), t
+    assert parse_acks(b"ack #1 deadbee\nack #2 wontfix: three words here\nack #3 nope") == {"1", "2"}
+    for t in ("#1 x\nack #1 deadbee\n".encode("utf-16"), "#1 x\n".encode("utf-16-le"), b"#1 x\n\x00", b"\xff\xfe#", b"#1 \xc3(", b"ack #1 wontfix: a\x00 b c"):
+        for fn in (parse_findings, parse_acks):  # not UTF-8 text: malformed, never "zero findings"
+            try:
+                fn(t)
+            except ValueError as e:
+                assert "UTF-8" in str(e), e
+            else:
+                raise AssertionError("%s accepted %r" % (fn.__name__, t))
+    for s in ("9", "a", "A.b_c-1", "0", "x" * 100):
+        assert ID.fullmatch(s), s
+    for s in ("", ".", "..", ".x", "-x", "_x", "a/b", "a b", "a\n", "9\n", "é", "a:"):
+        assert not ID.fullmatch(s), s
+    assert clean("a\x1b[31m\x00b\u202e\n c\x9bd" + "x" * 300).startswith("a [31m b c d") and len(clean("x" * 300)) == 200
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        home = tmp + "/kithome"  # the user's shared venv of the kit: the scripts re-exec on $HOME/.local/share/z0-harness/venv-3.12/bin/python
+        os.makedirs(home + "/.local/share/z0-harness/venv-3.12/bin")
+        os.symlink(sys.executable, home + "/.local/share/z0-harness/venv-3.12/bin/python")
+        env["HOME"] = home
+        rem, repo, wt = tmp + "/remote.git", tmp + "/repo", tmp + "/wt"
+        g(tmp, "init", "-q", "--bare", "-b", "main", rem)
+        g(tmp, "init", "-q", "-b", "main", repo)
+        put(repo + "/a.txt", "a\n")
+        g(repo, "add", "a.txt")
+        g(repo, "commit", "-qm", "a")
+        for b in ("story/9", "story/19", "story/10", "other"):
+            g(repo, "checkout", "-q", "-b", b, "main")
+            put(repo + "/" + b.replace("/", "-"), b + "\n")
+            g(repo, "add", ".")
+            g(repo, "commit", "-qm", b)
+        g(repo, "checkout", "-q", "main")
+        g(repo, "remote", "add", "origin", rem)
+        g(repo, "push", "-q", "--no-verify", "origin", "main")  # the remote has main, and refs/remotes/origin/main is known here
+        g(repo, "fetch", "-q", "origin")
+        put(repo + "/ahead.txt", "a local commit on main that the remote has not seen\n")  # else a push of main is "up to date" and git runs no hook
+        g(repo, "add", "ahead.txt")
+        g(repo, "commit", "-qm", "ahead")
+        S = g(repo, "rev-parse", "main")  # a real commit that is no story's: git must be able to compare the pushed shas
+        def commit_on(branch, name):
+            g(repo, "checkout", "-q", "-b", branch, "main" if branch == "feature" else "story/9")
+            put(repo + "/" + name, name + "\n")
+            g(repo, "add", name)
+            g(repo, "commit", "-qm", name)
+            g(repo, "checkout", "-q", "main")
+        hook = repo + "/.git/hooks/pre-push"
+        hookcopy(repo + "/.git")
+        st = repo + "/_z0-docs/stories/"
+
+        def story(sid, findings=None, acks=None):
+            for name, text in (("findings.md", findings), ("acks.md", acks)):
+                p = "%s%s/%s" % (st, sid, name)
+                if text is ...:  # keep the file as it is
+                    continue
+                if text is None:
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                else:
+                    put(p, text)
+
+        def remote_refs():
+            return set(g(rem, "for-each-ref", "--format=%(refname)").split())
+
+        def blocked(cwd, *args, mention=(), absent=()):
+            before = remote_refs()
+            r = run(["git", "push"] + list(args), cwd)
+            assert r.returncode != 0 and "z0-harness pre-push: refused" in r.stderr, (args, r.stderr)
+            assert remote_refs() == before, (args, "reached the remote")
+            for m in mention:
+                assert m in r.stderr, (args, m, r.stderr)
+            for m in absent:
+                assert m not in r.stderr, (args, m, r.stderr)
+
+        def allowed(cwd, *args, ref=None):
+            r = run(["git", "push"] + list(args), cwd)
+            assert r.returncode == 0, (args, r.stderr)
+            assert ref is None or ref in remote_refs(), (args, remote_refs())
+
+        def drop(*refs):
+            for x in refs:
+                g(rem, "update-ref", "-d", x)
+
+        # ---- real pushes: an open finding blocks every way to name the branch ----
+        story("9", "# Findings\n#1 high, a.py:3, bug\n## note\n#2 low, b.py:1, nit\n", None)
+        story("19", "#1 acked finding of another story\n", "ack #1 deadbee\n")
+        for args in (["origin", "story/9"], ["origin", "story/9:x"], ["origin", "story/9:refs/heads/x"], ["origin", "HEAD:refs/heads/story/9"],
+                     ["origin", "+story/9"], ["-f", "origin", "story/9"], ["origin", "story/9", "other"], ["--all", "origin"],
+                     ["--mirror", "origin"], ["origin", "story/9:refs/heads/main"], ["origin", "refs/heads/story/9:refs/heads/zzz"],
+                     ["origin", "other:refs/heads/story/9"], ["origin", "main:story/9"]):
+            blocked(repo, *args, mention=("story 9 #1 high, a.py:3, bug", "story 9 #2 low"), absent=("story 19",))
+        assert remote_refs() == {"refs/heads/main"}
+        g(tmp, "init", "-q", "-b", "main", tmp + "/otherrepo")  # `git --git-dir=<repo>/.git push` from ANOTHER repository's directory
+        before = remote_refs()
+        r = run(["git", "--git-dir", repo + "/.git", "push", "origin", "story/9"], tmp + "/otherrepo")
+        assert r.returncode != 0 and "z0-harness pre-push: refused" in r.stderr and remote_refs() == before, r.stderr  # refused (the main checkout cannot be verified from another directory: fail closed)
+        g(repo, "checkout", "-q", "story/9")  # HEAD names the story branch: `HEAD:x` and `@:x` push it too
+        blocked(repo, "origin", "HEAD:refs/heads/x")
+        blocked(repo, "origin", "@:refs/heads/x")
+        blocked(repo, "origin", "HEAD")
+        g(repo, "checkout", "-q", "main")
+        # the COMMIT check: the story's commits cannot go out under another name
+        tip9 = g(repo, "rev-parse", "story/9")
+        blocked(repo, "origin", tip9 + ":refs/heads/foo", mention=("story 9 #1 high, a.py:3, bug", "contains the tip of story/9"), absent=("story 19",))
+        blocked(repo, "origin", "story/9^{commit}:refs/heads/foo")
+        blocked(repo, "origin", tip9 + ":refs/tags/t9")  # a tag at the tip publishes the commits too
+        g(repo, "checkout", "-q", "--detach", "story/9")  # a detached HEAD at the tip
+        blocked(repo, "origin", "HEAD:refs/heads/foo", mention=("story 9 #1",))
+        g(repo, "checkout", "-q", "main")
+        commit_on("stack", "stacked.txt")  # a branch stacked on the story: contains its tip
+        blocked(repo, "origin", "stack", mention=("story 9 #1", "contains the tip of story/9"))
+        blocked(repo, "origin", "stack:refs/heads/zz")
+        stack_sha = g(repo, "rev-parse", "stack")  # a replace ref must not make is-ancestor lie
+        g(repo, "replace", stack_sha, g(repo, "commit-tree", stack_sha + "^{tree}", "-p", "main", "-m", "fake parent"))
+        blocked(repo, "origin", "stack", mention=("story 9 #1", "contains the tip of story/9"))
+        g(repo, "replace", "-d", stack_sha)
+        blocked(repo, rem, "stack", mention=("story 9 #1", "a push by URL has no tracking ref and is refused", "git remote add <name>"))  # by path: no tracking ref
+        commit_on("feature", "feature.txt")  # a feature branch cut from main: only the base is shared
+        allowed(repo, "origin", "feature", ref="refs/heads/feature")
+        allowed(repo, "origin", "story/9~1:refs/heads/prefix", ref="refs/heads/prefix")  # residual: a PREFIX of the story under another name
+        drop("refs/heads/feature", "refs/heads/prefix")
+        # a story whose branch was just cut from main (no commit yet) with an open finding: its tip is already in main, nothing is published
+        g(repo, "branch", "story/5", "origin/main")  # at what the remote has
+        story("5", "#1 x, open, in a story with no commit yet\n")
+        g(repo, "update-ref", "-d", "refs/remotes/origin/main")  # never fetched: fail closed, and say how to fix it
+        blocked(repo, "origin", "feature", mention=("story 5 #1", "run `git fetch origin`"))
+        g(repo, "fetch", "-q", "origin")
+        allowed(repo, "origin", "feature", ref="refs/heads/feature")
+        old_main = g(repo, "rev-parse", "main")  # the LOCAL main is not trusted: an agent can point it at the story
+        g(repo, "checkout", "-q", "other")
+        g(repo, "update-ref", "refs/heads/main", "story/9")
+        blocked(repo, "origin", "stack", mention=("story 9 #1",), absent=("story 5",))
+        blocked(repo, "origin", tip9 + ":refs/heads/foo", mention=("story 9 #1",))
+        g(repo, "update-ref", "refs/heads/main", old_main)
+        g(repo, "checkout", "-q", "main")
+        blocked(repo, "origin", "stack", mention=("story 9 #1", "contains the tip of story/9"), absent=("story 5",))  # still caught for story 9
+        blocked(repo, "origin", "story/5", mention=("story 5 #1",))  # its own name stays blocked
+        drop("refs/heads/feature")
+        shutil.rmtree(st + "5")
+        g(repo, "branch", "-D", "story/5")
+        # the default branch while ANY story has an open finding, by local or remote name
+        for args in (["origin", "main"], ["origin", "other:refs/heads/main"], ["origin", "main:refs/heads/x"], ["origin", "main", "other"]):
+            blocked(repo, *args, mention=("story 9 #1",), absent=("story 19",))
+        # allowed: another branch, a story/<x> with no folder, a tag (also one named like the story branch), exact id match
+        allowed(repo, "origin", "other", ref="refs/heads/other")
+        allowed(repo, "origin", "story/10", ref="refs/heads/story/10")  # a story/ prefix with a folder-less id
+        g(repo, "tag", "v1")
+        g(repo, "tag", "story/9", "other")
+        allowed(repo, "origin", "v1", ref="refs/tags/v1")
+        allowed(repo, "origin", "refs/tags/story/9", ref="refs/tags/story/9")
+        g(repo, "tag", "-d", "story/9")  # else `story/9` would name two refs
+        allowed(repo, "origin", "story/19", ref="refs/heads/story/19")  # story 19 is acked; story 9 is open: no confusion
+        drop("refs/heads/other", "refs/heads/story/10", "refs/heads/story/19", "refs/tags/v1", "refs/tags/story/9")
+        story("9", "#1 acked\n", "ack #1 deadbee\n")
+        story("19", "#1 open here\n", None)
+        allowed(repo, "origin", "story/9", ref="refs/heads/story/9")  # and the reverse: 19 open, 9 acked
+        allowed(repo, "origin", "stack", ref="refs/heads/stack")  # the stacked branch contains story 9 (acked), not story 19
+        drop("refs/heads/stack")
+        blocked(repo, "origin", "story/19", mention=("story 19 #1",), absent=("story 9 ",))
+        blocked(repo, "origin", "main")
+        # a delete is allowed even for a blocked branch; so is deleting through the default branch name of another story
+        story("9", "#1 reopened\n", None)
+        allowed(repo, "origin", ":story/9")
+        assert "refs/heads/story/9" not in remote_refs()
+        allowed(repo, "origin", "story/10")
+        story("9", "#1 acked\n", "ack #1 deadbee\n")
+        allowed(repo, "origin", "story/9")
+        story("9", "#1 reopened\n", None)
+        allowed(repo, "origin", "--delete", "story/9")
+        drop("refs/heads/story/10")
+
+        # ---- acks: a sha or three words unblock; a malformed one does not (real pushes of the three kinds) ----
+        story("19", None, None)
+        story("9", "#1 high, x:1, one\n#2 high, x:2, two\n", "ack #1 deadbee\nack #2 abc12\n")
+        blocked(repo, "origin", "story/9", mention=("story 9 #2",), absent=("story 9 #1",))
+        story("9", ..., "ack #1 deadbee\nack #2 wontfix: two words\n")
+        blocked(repo, "origin", "story/9", mention=("story 9 #2",))
+        story("9", ..., "ack #1 deadbee\nack #2 wontfix: three words here\n")
+        allowed(repo, "origin", "story/9", ref="refs/heads/story/9")
+        drop("refs/heads/story/9")
+        story("9", ..., "ack #1 " + "f" * 40 + "\nack #2 wontfix: a b c\n")
+        allowed(repo, "origin", "story/9", ref="refs/heads/story/9")
+        drop("refs/heads/story/9")
+        story("9", ..., None)
+        blocked(repo, "origin", "story/9")
+        story("9", "", None)  # findings.md without a finding: nothing is open
+        allowed(repo, "origin", "story/9", ref="refs/heads/story/9")
+        drop("refs/heads/story/9")
+
+        # ---- a linked worktree shares the hook and reads the MAIN worktree's files ----
+        story("9", "#1 high, x:1, one\n", None)
+        g(repo, "worktree", "add", "-q", wt, "story/9")
+        put(wt + "/_z0-docs/stories/9/findings.md", "")  # the worktree's own copies cannot hide the finding
+        put(wt + "/_z0-docs/stories/9/acks.md", "ack #1 deadbee\n")
+        put(wt + "/.z0-harness/config.json", '{"story_branch": "nomatch/{id}", "default_branch": "nomatch"}')
+        def lay(cwd, e=None):  # `--layout`: one line, `normal <main worktree>` (0) or `odd <reason>` (1); no stdin needed
+            r = run([sys.executable, me, "--layout"], cwd, None, e)
+            assert r.stderr == "" and r.stdout.endswith("\n") and r.stdout.count("\n") == 1, (r.stdout, r.stderr)
+            kind, _, rest = r.stdout.rstrip("\n").partition(" ")
+            assert (kind, r.returncode) in (("normal", 0), ("odd", 1)) and rest.startswith('"') and rest.isascii(), (r.stdout, r.returncode)
+            return kind, json.loads(rest)  # a JSON string: the path comes back exactly as it is
+
+        for cwd in (repo, wt):  # the main checkout and a linked worktree of it: the same normal layout, the MAIN worktree named
+            k, rest = lay(cwd)
+            assert k == "normal" and os.path.realpath(rest) == os.path.realpath(repo), (cwd, k, rest)
+        blocked(wt, "origin", "story/9", mention=("story 9 #1",))
+        blocked(wt, "origin", "HEAD:refs/heads/x", mention=("story 9 #1",))  # HEAD of THIS worktree is story/9
+        blocked(wt, "origin", "story/9:x")
+        blocked(wt, "origin", "main", mention=("story 9 #1",))
+        allowed(wt, "origin", "other", ref="refs/heads/other")
+        g(repo, "checkout", "-q", "other")
+        allowed(repo, "origin", "HEAD:refs/heads/y", ref="refs/heads/y")  # HEAD of the main worktree is `other`
+        g(repo, "checkout", "-q", "main")
+        drop("refs/heads/other", "refs/heads/y")
+        g(repo, "worktree", "remove", "--force", wt)
+
+        # a duplicate #N makes the file malformed: an old ack must not close a new #1 (real pushes, the story branch and the default branch)
+        story("9", "#1 old finding, acked\n#2 other\n#1 new finding with a reused number\n", "ack #1 deadbee\nack #2 deadbee\n")
+        blocked(repo, "origin", "story/9", mention=("story 9: duplicate finding #1: numbers are never reused across rounds",))
+        blocked(repo, "origin", "main", mention=("duplicate finding #1: numbers are never reused across rounds",))
+        story("9", "#1 old\n#01 new\n", "ack #1 deadbee\n")
+        blocked(repo, "origin", "story/9", mention=("duplicate finding #1",))
+        story("9", "#1 old\n#2 new\n", "ack #1 deadbee\nack #2 deadbee\n")
+        allowed(repo, "origin", "story/9", ref="refs/heads/story/9")
+        drop("refs/heads/story/9")
+
+        # a MERGED story that later gets a finding does not block unrelated branches cut from main; the default branch itself stays refused
+        g(repo, "checkout", "-q", "-b", "story/6", "main")
+        put(repo + "/six.txt", "6\n")
+        g(repo, "add", "six.txt")
+        g(repo, "commit", "-qm", "six")
+        g(repo, "checkout", "-q", "main")
+        g(repo, "merge", "-q", "--no-ff", "-m", "merge 6", "story/6")
+        story("6", "#1 old\n#2 new finding after the merge\n", "ack #1 deadbee\n")
+        g(repo, "branch", "-D", "feature")
+        commit_on("feature", "feature3.txt")
+        main_sha = g(repo, "rev-parse", "main")
+        blocked(repo, "origin", "feature", mention=("story 6 #2",))  # merged here only: the remote has not seen it, so it is not "already published"
+        blocked(repo, "origin", main_sha + ":refs/heads/main2", mention=("story 6 #2",))
+        g(repo, "push", "-q", "--no-verify", "origin", "main")  # now the remote has the merge (and refs/remotes/origin/main says so)
+        allowed(repo, "origin", "feature", ref="refs/heads/feature")
+        allowed(repo, "origin", main_sha + ":refs/heads/main2", ref="refs/heads/main2")
+        drop("refs/heads/main2")
+        g(repo, "checkout", "-q", "other")  # a server-side merge and a stale or absent local main: the branch is cut from origin/main
+        g(repo, "update-ref", "refs/heads/main", S)
+        allowed(repo, "origin", "feature", ref="refs/heads/feature")
+        g(repo, "branch", "-D", "main")
+        allowed(repo, "origin", "feature", ref="refs/heads/feature")
+        g(repo, "branch", "main", "origin/main")
+        g(repo, "checkout", "-q", "main")
+        drop("refs/heads/feature")
+        blocked(repo, "origin", "main:refs/heads/main2", mention=("story 6 #2",))  # the default branch by its local name
+        blocked(repo, "origin", "story/6", mention=("story 6 #2",))
+        shutil.rmtree(st + "6")
+
+        # ---- direct calls, as git makes them: stdin lines, config, fail closed ----
+        def call(lines, cwd=repo, e=None, timeout=60):  # a hang still fails; 15 s expired 3 times in 87 runs on 3.8 under 8 busy loops (CPU starvation)
+            inp = "".join(l + "\n" for l in lines)
+            return run([sys.executable, me, "origin", "url"], cwd, inp, e, timeout)
+
+        def ln(local, remote, lsha=S, rsha=Z):
+            return "%s %s %s %s" % (local, lsha, remote, rsha)
+
+        def refused(r, *words):
+            assert r.returncode == 1 and r.stdout == "" and "z0-harness pre-push: refused" in r.stderr, (r.returncode, r.stderr)
+            for w in words:
+                assert w in r.stderr, (w, r.stderr)
+
+        story("9", "#1 high, x:1, one\n", None)
+        refused(call([ln("refs/heads/story/9", "refs/heads/story/9")]), "story 9 #1")
+        refused(call([ln("refs/heads/q", "refs/heads/q", "1" * 40)]), "cannot check", "cannot compare commit")  # a sha git cannot compare: fail closed
+        refused(call([ln(tip9, "refs/heads/q", tip9)]), "contains the tip of story/9")  # a raw commit, local field is not a ref
+        refused(call([ln("HEAD", "refs/heads/q", tip9)]), "story 9 #1")  # HEAD is main here: caught by name, once per finding
+        # a filler commit whose id sorts BEFORE the story tip: every pushed sha is compared, not only the first. A random id is below the tip with
+        # probability tip/16**40, so the chance that no filler is found in N tries is 1/(N+1) over all tips: 1 in 501 runs with 500 tries (the flake)
+        for i in range(20000):
+            filler = g(repo, "commit-tree", S + "^{tree}", "-m", "filler %d" % i)
+            if filler < tip9:
+                break
+        assert filler < tip9, ("no filler id below the story tip", filler, tip9, i)
+        refused(call([ln("refs/heads/q", "refs/heads/q", filler), ln("refs/heads/q2", "refs/heads/q2", tip9)]), "contains the tip of story/9")
+        refused(call([ln("refs/heads/q2", "refs/heads/q2", tip9), ln("refs/heads/q", "refs/heads/q", filler)]), "contains the tip of story/9")
+        assert call([ln("refs/heads/q", "refs/heads/q", filler), ln("refs/heads/q2", "refs/heads/q2", S)]).returncode == 0
+        assert call([ln("refs/heads/q", "refs/heads/q", tip9, tip9)]).returncode == 0  # the remote's ref already has the story tip
+        assert call([ln("refs/heads/q", "refs/heads/q", tip9, S)]).returncode == 1  # a remote sha without it does not excuse
+        root_c = g(repo, "rev-parse", "story/9~1")  # the direction of the remote-sha test: the remote must have a commit that CONTAINS the tip
+        refused(call([ln("refs/heads/q", "refs/heads/q", stack_sha, root_c)]), "contains the tip of story/9")  # it has only an ancestor of the tip
+        assert call([ln("refs/heads/q", "refs/heads/q", stack_sha, stack_sha)]).returncode == 0
+        assert call([ln("refs/heads/story/9", "refs/heads/story/9", Z)]).returncode == 0  # delete
+        assert call([ln("(delete)", "refs/heads/main", Z)]).returncode == 0
+        assert call([ln("refs/tags/story/9", "refs/tags/story/9")]).returncode == 0
+        assert call([ln("refs/heads/story/9/x", "refs/heads/story/9/x")]).returncode == 0  # id "9/x" is not an id
+        put(st + "9/sub/findings.md", "#1 open, in a folder below story 9\n")
+        assert call([ln("refs/heads/story/9/sub", "refs/heads/story/9/sub")]).returncode == 0  # "9/sub" is not an id: no walk into folders
+        shutil.rmtree(st + "9/sub")
+        assert call([ln("refs/heads/xstory/9", "refs/heads/story/9x")]).returncode == 0
+        assert call([ln("refs/remotes/origin/story/9", "refs/notes/story/9")]).returncode == 0
+        assert call([]).returncode == 0  # nothing to push
+        refused(call([ln("refs/heads/other", "refs/heads/other"), ln("refs/heads/story/9", "refs/heads/q")]), "story 9 #1")
+        refused(call([ln("refs/heads/other", "refs/heads/main", S, "2" * 40)]), "story 9 #1")  # a normal update, not a create
+        refused(call([ln("refs/heads/other", "refs/heads/main", S, "2" * 64)]), "story 9 #1")
+        story("9", "#1 acked\n", "ack #1 deadbee\n")  # nothing open: the shas are not even compared
+        assert call([ln("refs/heads/q", "refs/heads/q", "1" * 40)]).returncode == 0
+        story("9", "#1 high, x:1, one\n", None)
+        # custom config: pattern and default branch
+        put(repo + "/.z0-harness/config.json", '{"story_branch": "wip/{id}-x", "default_branch": "trunk"}')
+        refused(call([ln("refs/heads/wip/9-x", "refs/heads/q")]), "story 9 #1")
+        refused(call([ln("refs/heads/q", "refs/heads/trunk")]), "story 9 #1")
+        assert call([ln("refs/heads/story/9", "refs/heads/main")]).returncode == 0  # no longer the pattern, no longer the default
+        assert call([ln("refs/heads/wip/9", "refs/heads/wip/9-y"), ln("refs/heads/wip/19-x", "refs/heads/x-wip/9-x")]).returncode == 0
+        # hostile config values and files: refuse (fail closed), and say why
+        cfgp = repo + "/.z0-harness/config.json"
+        for badcfg in ("{not json", "[]", '{"story_branch": 5}', '{"story_branch": "story/"}', '{"story_branch": "{id}{id}"}', '{"story_branch": ""}',
+                       '{"default_branch": ""}', '{"default_branch": ["main"]}', '{"default_branch": null}', '{"default_branch": "a\\nb"}',
+                       '{"story_branch": "x/{id}\\u0000"}', '{"story_branch": "' + "x" * 300 + '/{id}"}', "\xff"):
+            put(cfgp, badcfg)
+            refused(call([ln("refs/heads/other", "refs/heads/other")]), "cannot check", "pattern with {id} once" if badcfg in ('{"story_branch": "story/"}', '{"story_branch": "{id}{id}"}') else "")
+        put(cfgp, '{"gate": 5}')  # a bad gate value does not stop a push: the keys are read one by one
+        assert call([ln("refs/heads/other", "refs/heads/other")]).returncode == 0
+        os.unlink(cfgp)
+        refused(call(["only three fields"]), "cannot check")
+        refused(call(["a b c d e"]), "cannot check")
+        refused(call([ln("refs/heads/other", "refs/heads/other") + "\x1b[31m"]), "cannot check")
+        r = run([sys.executable, me, "origin", "url"], tmp, ln("refs/heads/other", "refs/heads/other") + "\n", dict(env, GIT_DIR=tmp + "/nonexistent"))
+        refused(r, "cannot check")  # not a repository
+        os.makedirs(tmp + "/plain")
+        refused(run([sys.executable, me, "origin", "url"], tmp + "/plain", "", env), "cannot check")
+        # dubious ownership (git's own test knob): refused with the cause named, not "not a repository"
+        refused(call([ln("refs/heads/other", "refs/heads/other")], e=dict(env, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")),
+                "dubious ownership", "safe.directory yourself", "the push is refused to be safe")
+        # a file named z0-harness-main changes nothing in a normal repo (nothing names the main worktree by hand: an agent can write it)
+        os.makedirs(tmp + "/fakemain/_z0-docs/stories/9")
+        story("9", "#1 high, x:1, one\n", None)
+        one = [ln("refs/heads/other", "refs/heads/other")]
+        put(repo + "/.git/z0-harness-main", tmp + "/fakemain\n")
+        refused(call([ln("refs/heads/story/9", "refs/heads/story/9")]), "story 9 #1 high")
+        g(repo, "worktree", "add", "-q", tmp + "/wt3", "other")
+        refused(call([ln("refs/heads/story/9", "refs/heads/story/9")], tmp + "/wt3"), "story 9 #1 high")
+        assert call(one).returncode == 0 and call(one, tmp + "/wt3").returncode == 0  # a normal repo and its linked worktree stay normal
+        os.unlink(repo + "/.git/z0-harness-main")
+        # config can only move a normal repository to odd (stricter), never an odd one out of it
+        for key, val in (("core.bare", "true"), ("core.worktree", tmp + "/emptydir")):
+            os.makedirs(tmp + "/emptydir", exist_ok=True)
+            g(repo, "config", key, val)
+            for cwd in ((repo, tmp + "/wt3") if key == "core.bare" else (repo,)):  # core.worktree concerns the main checkout only
+                r = call(one, cwd)
+                refused(r, "not supported by the push gate in v0.1", "ask the owner")
+                assert "no-verify" not in r.stderr
+            g(repo, "config", "--unset", key)
+        assert call(one).returncode == 0
+        g(repo, "worktree", "remove", "--force", tmp + "/wt3")
+        shutil.rmtree(repo + "/" + DOCS)
+        # every other layout: EVERY push is refused, the layout named, "this layout is not supported by the push gate in v0.1: ask the owner",
+        # and a z0-harness-main file in the git dir changes nothing
+        def odd(cwd, layout, gitdir, *more):
+            r = call(one, cwd)
+            refused(r, layout, "not supported by the push gate in v0.1", "ask the owner", *more)
+            k, rest = lay(cwd)  # `--layout` agrees: odd, with the same reason
+            assert k == "odd" and layout in rest and "not supported by the push gate in v0.1" in rest, (k, rest)
+            assert "no-verify" not in r.stderr
+            put(gitdir + "/z0-harness-main", tmp + "/fakemain\n")
+            refused(call(one, cwd), layout, "not supported by the push gate in v0.1")
+            os.unlink(gitdir + "/z0-harness-main")
+        g(tmp, "init", "-q", "-b", "main", "--separate-git-dir", tmp + "/sep.git", tmp + "/sep")
+        odd(tmp + "/sep", "separate git dir", tmp + "/sep.git")
+        g(tmp, "init", "-q", "-b", "main", tmp + "/subsrc")
+        g(tmp + "/subsrc", "commit", "-q", "--allow-empty", "-m", "s")
+        g(tmp, "init", "-q", "-b", "main", tmp + "/sup")
+        g(tmp + "/sup", "-c", "protocol.file.allow=always", "submodule", "add", "-q", tmp + "/subsrc", "sub")
+        odd(tmp + "/sup/sub", "a submodule", tmp + "/sup/.git/modules/sub")
+        g(tmp, "clone", "-q", "--bare", repo, tmp + "/bare2.git")
+        g(tmp + "/bare2.git", "worktree", "add", "-q", tmp + "/bw", "main")
+        odd(tmp + "/bw", "linked worktree of a bare repository", tmp + "/bare2.git")
+        odd(tmp + "/bare2.git", "a bare repository", tmp + "/bare2.git")
+        # git dirs NAMED .git that are not normal (a bare repository cloned to x/.git; --separate-git-dir x/.git), as the reviewer built them
+        g(tmp, "clone", "-q", "--bare", repo, tmp + "/dot/.git")
+        g(tmp + "/dot/.git", "worktree", "add", "-q", tmp + "/dw", "story/9")
+        odd(tmp + "/dw", "linked worktree of a bare repository", tmp + "/dot/.git")
+        refused(call([ln("refs/heads/story/9", "refs/heads/dotx")], tmp + "/dw"), "not supported by the push gate")
+        odd(tmp + "/dot/.git", "a bare repository", tmp + "/dot/.git")
+        for cwd in (tmp + "/dw", tmp + "/dot/.git", tmp + "/bw"):  # flipping core.bare to false does NOT make a bare repository normal
+            g(tmp + "/bare2.git" if cwd == tmp + "/bw" else tmp + "/dot/.git", "config", "core.bare", "false")
+            refused(call(one, cwd), "not supported by the push gate" if cwd == tmp + "/bw" else "no index file")  # flipping config alone does not make it normal
+        os.makedirs(tmp + "/store")
+        g(tmp, "init", "-q", "-b", "main", "--separate-git-dir", tmp + "/store/.git", tmp + "/sep2")
+        r = call(one, tmp + "/sep2")  # no index file: its own message, with the way out, not "ask the owner"
+        refused(r, "this repository has no index file")
+        assert "ask the owner" not in r.stderr and "not supported" not in r.stderr and "read-tree" not in r.stderr
+        put(tmp + "/sep2/f.txt", "f\n")  # with an index (a real checkout): its work tree is still not the parent of the git dir
+        g(tmp + "/sep2", "add", "f.txt")
+        g(tmp + "/sep2", "commit", "-q", "-m", "s")
+        odd(tmp + "/sep2", "separate git dir", tmp + "/store/.git", "work tree is not the parent")
+        g(tmp + "/sep", "commit", "-q", "--allow-empty", "-m", "x")  # a linked worktree of a --separate-git-dir repository
+        g(tmp + "/sep", "worktree", "add", "-q", "-b", "sw", tmp + "/sepw")
+        odd(tmp + "/sepw", "linked worktree", tmp + "/sep.git")
+        # a repository with no index file: its own message and the way out (a fresh init, `clone --no-checkout`, and a linked worktree of it)
+        g(tmp, "init", "-q", "-b", "main", tmp + "/fresh")
+        def noindex(r):  # ONE text, no command (and none that could be fail-open advice)
+            refused(r, NOIDX, "Populate the work tree and the index yourself in the main checkout", "This gate runs no command for you.")
+            for bad in ("read-tree", "reset", "checkout -f", "git commit", "`", "ask the owner", "not supported"):
+                assert bad not in r.stderr, (bad, r.stderr)
+
+        noindex(call(one, tmp + "/fresh"))  # a fresh init, no commit yet
+        for odd_name in ("two  spaces", "tab\there", "trailing ", " leading", "q\"uote", "back\\slash", "uni\u00e9\u4e2d"):  # the path is printed unchanged
+            g(tmp, "init", "-q", "-b", "main", tmp + "/p/" + odd_name)
+            put(tmp + "/p/" + odd_name + "/f.txt", "f\n")
+            g(tmp + "/p/" + odd_name, "add", "f.txt")
+            k, rest = lay(tmp + "/p/" + odd_name)
+            assert k == "normal" and rest == os.path.realpath(tmp + "/p/" + odd_name), (odd_name, rest)
+        assert lay(tmp + "/fresh")[0] == "odd" and "no index file" in lay(tmp + "/fresh")[1]
+        assert lay(tmp)[0] == "odd" and "not inside a git repository" in lay(tmp)[1]  # not a repository at all
+        for val in ("yes", "on", "1", "true"):  # every spelling git reads as true makes the repository bare, for the push AND for --layout
+            g(repo, "config", "core.bare", val)
+            r = call(one)
+            refused(r, "a bare repository")
+            assert lay(repo)[0] == "odd" and "bare" in lay(repo)[1], (val, lay(repo))
+        g(repo, "config", "core.bare", "false")
+        put(tmp + "/fresh/_z0-docs/stories/9/findings.md", "#1 open in a fresh repo\n")  # the user's own work: files on disk, committed
+        g(tmp + "/fresh", "add", "-A")
+        g(tmp + "/fresh", "commit", "-q", "-m", "first")
+        refused(call([ln("refs/heads/story/9", "refs/heads/zz")], tmp + "/fresh"), "story 9 #1 open in a fresh repo")
+        g(tmp, "clone", "-q", "--no-checkout", repo, tmp + "/nc")
+        noindex(call(one, tmp + "/nc"))
+        g(tmp + "/nc", "worktree", "add", "-q", "-b", "ncx", tmp + "/ncw")
+        noindex(call(one, tmp + "/ncw"))  # a linked worktree of such a clone
+        g(tmp + "/nc", "checkout", "-f", "HEAD")  # the user populates it by hand (the test does what the user would do)
+        assert call(one, tmp + "/nc").returncode == 0 and call(one, tmp + "/ncw").returncode == 0
+        # a no-checkout clone with COMMITTED findings: after the user's own checkout the findings count (and an ack frees the push)
+        g(tmp, "init", "-q", "-b", "main", tmp + "/f1src")
+        put(tmp + "/f1src/_z0-docs/stories/9/findings.md", "#1 open\n")
+        g(tmp + "/f1src", "add", "-A")
+        g(tmp + "/f1src", "commit", "-q", "-m", "findings")
+        g(tmp + "/f1src", "branch", "story/9")
+        flines = [ln("refs/heads/story/9", "refs/heads/zz")]
+        g(tmp, "clone", "-q", "--no-checkout", tmp + "/f1src", tmp + "/f1c")
+        g(tmp + "/f1c", "branch", "story/9", "origin/story/9")
+        noindex(call(flines, tmp + "/f1c"))
+        g(tmp + "/f1c", "checkout", "-f", "HEAD")
+        refused(call(flines, tmp + "/f1c"), "story 9 #1 open")
+        put(tmp + "/f1c/_z0-docs/stories/9/acks.md", "ack #1 wontfix: these are words\n")
+        assert call(flines, tmp + "/f1c").returncode == 0
+        # init + fetch + update-ref: HEAD resolves, nothing is on disk; the gate cannot check it; once the user checks out, the finding refuses
+        for k in ("f1e", "f1g"):
+            g(tmp, "init", "-q", "-b", "main", tmp + "/" + k)
+            g(tmp + "/" + k, "remote", "add", "origin", tmp + "/f1src")
+            g(tmp + "/" + k, "fetch", "-q", "origin")
+            g(tmp + "/" + k, "update-ref", "refs/heads/main", "origin/main")
+            g(tmp + "/" + k, "branch", "story/9", "origin/story/9")
+            noindex(call(flines, tmp + "/" + k))
+        g(tmp + "/f1g", "checkout", "-f", "HEAD")
+        refused(call(flines, tmp + "/f1g"), "story 9 #1 open")
+        # documented residual: adding some other file creates an index while the committed findings are still missing on disk
+        put(tmp + "/f1e/x.txt", "x\n")
+        g(tmp + "/f1e", "add", "x.txt")
+        assert call(flines, tmp + "/f1e").returncode == 0
+        # a linked worktree of a no-checkout clone: the push from the linked one is refused until the main checkout is populated by hand
+        g(tmp, "clone", "-q", "--no-checkout", tmp + "/f1src", tmp + "/f1w")
+        g(tmp + "/f1w", "branch", "story/9", "origin/story/9")
+        g(tmp + "/f1w", "worktree", "add", "-q", "-f", "--no-checkout", tmp + "/f1ww", "story/9")
+        noindex(call(flines, tmp + "/f1ww"))
+        g(tmp + "/f1w", "checkout", "-f", "HEAD")
+        refused(call(flines, tmp + "/f1ww"), "story 9 #1 open")
+        # no module text or docstring gives a command for it
+        doc = "".join(n.value.value for n in __import__("ast").parse(open(__file__, encoding="utf8").read()).body[:2] if isinstance(n, __import__("ast").Expr)) + main_worktree.__doc__ + git.__doc__  # the exec line and the module docstring: the first two statements
+        for bad in ("read-tree", "reset -u", "checkout -f", "git commit"):
+            assert bad not in doc, bad
+        # core.worktree moves the work tree away from the parent of the git dir: odd from the main checkout AND from a linked worktree
+        os.makedirs(tmp + "/s5/store")
+        g(tmp, "init", "-q", "-b", "main", "--separate-git-dir", tmp + "/s5/store/.git", tmp + "/s5/real")
+        put(tmp + "/s5/real/a.txt", "a\n")
+        g(tmp + "/s5/real", "add", "a.txt")
+        g(tmp + "/s5/real", "commit", "-q", "-m", "a")
+        g(tmp + "/s5/real", "branch", "story/9")
+        g(tmp, "--git-dir", tmp + "/s5/store/.git", "config", "core.worktree", tmp + "/s5/real")
+        g(tmp, "--git-dir", tmp + "/s5/store/.git", "worktree", "add", "-q", tmp + "/s5/w5", "story/9")
+        refused(call(one, tmp + "/s5/real"), "not supported by the push gate in v0.1")
+        r = call([ln("refs/heads/story/9", "refs/heads/story/9")], tmp + "/s5/w5")
+        refused(r, "not supported by the push gate in v0.1", "core.worktree")
+        # a REAL push from the linked worktree (git sets GIT_DIR there) and from the main checkout
+        g(tmp, "init", "-q", "--bare", "-b", "main", tmp + "/s5/rem.git")
+        g(tmp, "--git-dir", tmp + "/s5/store/.git", "remote", "add", "origin", tmp + "/s5/rem.git")
+        hookcopy(tmp + "/s5/store/.git")
+        for cwd in (tmp + "/s5/w5", tmp + "/s5/real"):
+            r = run(["git", "push", "origin", "story/9:refs/heads/zz"], cwd)
+            assert r.returncode != 0 and "z0-harness pre-push: refused" in r.stderr and "core.worktree" in r.stderr, (cwd, r.stderr)
+            assert g(tmp + "/s5/rem.git", "for-each-ref") == "", cwd
+        # config PLUS a forged index file makes a bare clone look normal (documented: two deliberate writes inside .git, the power of --no-verify);
+        # either one alone is still refused
+        g(tmp, "clone", "-q", "--bare", repo, tmp + "/dot2/.git")
+        g(tmp + "/dot2/.git", "worktree", "add", "-q", tmp + "/dw2", "story/9")
+        refused(call(one, tmp + "/dw2"), "not supported by the push gate")
+        put(tmp + "/dot2/.git/index", "")
+        refused(call(one, tmp + "/dw2"), "not supported by the push gate")  # an index alone: still bare
+        os.unlink(tmp + "/dot2/.git/index")
+        g(tmp + "/dot2/.git", "config", "core.bare", "false")
+        refused(call(one, tmp + "/dw2"), "no index file")  # core.bare=false alone: no index
+        put(tmp + "/dot2/.git/index", "")
+        assert call(one, tmp + "/dw2").returncode == 0  # both: looks normal (the documented residual)
+        big = run([sys.executable, me, "origin", "url"], repo, "x" * (MAX + 10), env)
+        refused(big, "over 1 MB")
+
+        # ---- the files of a cloned repo are untrusted: no hang, no read through a link, no read of a huge file ----
+        fp, ap = st + "9/findings.md", st + "9/acks.md"
+
+        def reset():
+            if os.path.islink(st + "9"):
+                os.unlink(st + "9")
+            shutil.rmtree(st + "9", ignore_errors=True)
+            shutil.rmtree(tmp + "/elsewhere", ignore_errors=True)
+            for p in ("fifo", "empty", "acks-elsewhere"):
+                if os.path.lexists(tmp + "/" + p):
+                    os.unlink(tmp + "/" + p)
+            os.makedirs(st + "9")
+
+        def zero():
+            os.symlink("/dev/zero", fp)
+
+        def fifo_link():
+            os.mkfifo(tmp + "/fifo")
+            os.symlink(tmp + "/fifo", fp)
+
+        def fifo_itself():
+            os.mkfifo(fp)
+
+        def empty_link():  # a link to a perfectly good empty file: still a link, still refused
+            put(tmp + "/empty", "")
+            os.symlink(tmp + "/empty", fp)
+
+        def acks_fifo():
+            put(fp, "#1 x\n")
+            os.mkfifo(ap)
+
+        def acks_link():  # the ack is real but lives behind a link: it must not count
+            put(fp, "#1 x\n")
+            put(tmp + "/acks-elsewhere", "ack #1 deadbee\n")
+            os.symlink(tmp + "/acks-elsewhere", ap)
+
+        def huge():
+            put(fp, "#1 x\n" + "y" * (MAX + 5))
+
+        def as_dir():
+            os.makedirs(fp)
+
+        def utf16_findings():
+            with open(fp, "wb") as fh:
+                fh.write("#1 x\n".encode("utf-16"))
+
+        def utf16_acks():
+            put(fp, "#1 x\n")
+            with open(ap, "wb") as fh:
+                fh.write("ack #1 deadbee\n".encode("utf-16"))
+
+        def story_dir_link():
+            os.rmdir(st + "9")
+            put(tmp + "/elsewhere/findings.md", "")
+            os.symlink(tmp + "/elsewhere", st + "9")
+
+        for setup, word in ((zero, "cannot read"), (fifo_link, "cannot read"), (fifo_itself, "not a regular file"), (empty_link, "cannot read"),
+                            (acks_fifo, "not a regular file"), (acks_link, "cannot read"), (huge, "over 1 MB"), (as_dir, "not a regular file"),
+                            (story_dir_link, "cannot read"), (utf16_findings, "not UTF-8 text"), (utf16_acks, "not UTF-8 text")):
+            for lines in ([ln("refs/heads/story/9", "refs/heads/story/9")], [ln("refs/heads/main", "refs/heads/main")]):
+                reset()
+                setup()
+                refused(call(lines, timeout=60), "story 9", word)
+        reset()
+        assert call([ln("refs/heads/main", "refs/heads/main")]).returncode == 0  # control: an empty story folder is fine
+        shutil.rmtree(st + "9", ignore_errors=True)
+        # `_z0-docs` or `_z0-docs/stories` as a link: listing for the default branch refuses; a story branch finds nothing under a link
+        shutil.rmtree(repo + "/" + DOCS)
+        os.makedirs(tmp + "/h2/stories/9")
+        put(tmp + "/h2/stories/9/findings.md", "#1 x\n")
+        os.symlink(tmp + "/h2", repo + "/" + DOCS)
+        refused(call([ln("refs/heads/main", "refs/heads/main")]), "cannot read _z0-docs (")
+        refused(call([ln("refs/heads/story/9", "refs/heads/story/9")]), "cannot read _z0-docs (")
+        os.unlink(repo + "/" + DOCS)
+        os.makedirs(repo + "/" + DOCS)
+        os.symlink(tmp + "/h2/stories", repo + "/_z0-docs/stories")
+        refused(call([ln("refs/heads/main", "refs/heads/main")]), "cannot read _z0-docs/stories (")
+        os.unlink(repo + "/_z0-docs/stories")
+        put(repo + "/_z0-docs/stories", "a file\n")  # `stories` is a file: not a directory
+        refused(call([ln("refs/heads/main", "refs/heads/main")]), "cannot read _z0-docs/stories (")
+        os.unlink(repo + "/_z0-docs/stories")
+        assert call([ln("refs/heads/main", "refs/heads/main")]).returncode == 0  # no stories folder at all: nothing is open
+        shutil.rmtree(repo + "/" + DOCS)
+        assert call([ln("refs/heads/main", "refs/heads/main")]).returncode == 0
+        assert call([ln("refs/heads/q", "refs/heads/q", "1" * 40)]).returncode == 0  # no story: the sha is never compared
+        # a folder name that is not an id is ignored; a file named like an id is not a story
+        put(st + "bad name/findings.md", "#1 x\n")
+        put(st + ".hidden/findings.md", "#1 x\n")
+        put(st + "7", "a file, not a folder\n")
+        story("8", "#1 open\n", "ack #1 deadbee\n")
+        assert call([ln("refs/heads/main", "refs/heads/main")]).returncode == 0
+        story("8", "#1 open\n", None)
+        refused(call([ln("refs/heads/main", "refs/heads/main")]), "story 8 #1")
+        assert call([ln("refs/heads/q", "refs/heads/q")]).returncode == 0  # story 8 is open, but there is no branch of it here: nothing to compare
+        story("8", "#1 a\x1b[31mred\x07 \u202eev\n", None)  # control characters in a finding never reach the terminal
+        r = call([ln("refs/heads/story/8", "refs/heads/q")])
+        refused(r, "story 8 #1 a [31mred ev")
+        assert "\x1b" not in r.stderr and "\x07" not in r.stderr and "\u202e" not in r.stderr
+        shutil.rmtree(repo + "/" + DOCS)
+
+        # ---- hostile repo config never runs a program: the helper, then the hook, against a repo that tries everything ----
+        marks = tmp + "/marks"
+        os.makedirs(marks)
+        for n in ("fsm", "filter", "efilter", "gfilter", "alias", "inc", "ssh", "hooks", "pager", "ext"):
+            put("%s/%s.sh" % (tmp, n), "#!/bin/sh\ntouch %s/%s\n%s" % (marks, n, "cat\n" if n.endswith("filter") else ""))
+            os.chmod("%s/%s.sh" % (tmp, n), 0o755)
+        put(tmp + "/hp/pre-push", "#!/bin/sh\ntouch %s/hooks\n" % marks)
+        for h in ("reference-transaction", "post-index-change", "post-checkout", "pre-auto-gc"):
+            put(tmp + "/hp/" + h, "#!/bin/sh\ntouch %s/hooks\n" % marks)
+        for h in os.listdir(tmp + "/hp"):
+            os.chmod(tmp + "/hp/" + h, 0o755)
+        put(tmp + "/inc.cfg", "[core]\n\tfsmonitor = %s/inc.sh\n" % tmp)
+        put(repo + "/.gitattributes", "* filter=x\ng.txt filter=g\ne.txt filter=e\n")
+        for n in ("f", "g", "e"):
+            put("%s/%s.txt" % (repo, n), n + "\n")
+        g(repo, "config", "core.fsmonitor", tmp + "/fsm.sh")
+        g(repo, "config", "filter.x.clean", tmp + "/filter.sh")
+        g(repo, "config", "alias.rev-parse", "!" + tmp + "/alias.sh")
+        g(repo, "config", "alias.status", "!" + tmp + "/alias.sh")
+        g(repo, "config", "include.path", tmp + "/inc.cfg")
+        g(repo, "config", "includeIf.gitdir:" + repo + "/.path", tmp + "/inc.cfg")
+        g(repo, "config", "core.sshCommand", tmp + "/ssh.sh")
+        g(repo, "config", "core.hooksPath", tmp + "/hp")
+        g(repo, "config", "core.pager", tmp + "/pager.sh")
+        g(repo, "config", "diff.external", tmp + "/ext.sh")
+        g(repo, "config", "core.editor", tmp + "/ext.sh")
+
+        def fired():
+            return sorted(os.listdir(marks))
+
+        def clear():
+            for m in fired():
+                os.unlink(marks + "/" + m)
+
+        def touch(t):
+            for n in ("f", "g", "e"):
+                os.utime("%s/%s.txt" % (repo, n), (t, t))  # a changed mtime makes status look at the content, through the clean filter
+
+        # the caller's world: a global config with a clean filter for g.txt, and one in GIT_CONFIG_COUNT for e.txt
+        os.makedirs(tmp + "/home")
+        put(tmp + "/home/.gitconfig", '[filter "g"]\n\tclean = %s/gfilter.sh\n' % tmp)
+        henv = dict(env, HOME=tmp + "/home", GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="filter.e.clean", GIT_CONFIG_VALUE_0=tmp + "/efilter.sh",
+                    GIT_PAGER=tmp + "/pager.sh", GIT_EXTERNAL_DIFF=tmp + "/ext.sh", GIT_SSH_COMMAND=tmp + "/ssh.sh")
+        del henv["GIT_CONFIG_GLOBAL"]
+        # control: the same repo and world do run their programs when git is called the plain way (else this fixture proves nothing)
+        run(["git", "add", "."], repo, "", timeout=20)
+        touch(1)
+        run(["git", "status", "--porcelain"], repo, "", henv, timeout=20)
+        assert {"inc", "filter", "efilter", "gfilter"} <= set(fired()), "fixture too weak: plain `git status` ran only %s" % fired()
+        clear()
+        # our helper under the same world: what an option or a clean environment can switch off, it switches off (a mutation that drops
+        # one of them fails here)
+        saved = dict(os.environ)
+        os.environ.update({k: v for k, v in henv.items() if k.startswith("GIT_") or k == "HOME"})
+        try:
+            touch(2)
+            git(["status", "--porcelain"], repo)
+            touch(4)
+            git(["update-index", "-q", "--refresh"], repo)  # writes the index: runs post-index-change of core.hooksPath unless switched off
+            git(["rev-parse", "HEAD"], repo)
+            git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repo)
+            # a clean filter of the repo is not switched off by any option (that is why only rev-parse is ever run); the hook calls below prove it
+            assert set(fired()) <= {"filter"}, "git() ran a program: %s" % fired()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        # the hook itself, with the hostile repo config and a hostile caller environment
+        clear()
+        story("9", "#1 high, x:1, one\n", None)
+        for e in (env, henv):
+            touch(3)
+            refused(call([ln("refs/heads/story/9", "refs/heads/story/9")], e=e), "story 9 #1")
+            assert call([ln("refs/heads/other", "refs/heads/other")], e=e).returncode == 0
+            refused(call([ln("refs/heads/main", "refs/heads/main")], e=e), "story 9 #1")
+            refused(call([ln("HEAD", "refs/heads/x")], e=e), "story 9 #1")  # HEAD is main here: the default branch is pushed
+            assert fired() == [], "the hook ran a program of the repository: %s" % fired()
+
+        # ---- the environment and flags of EVERY git call, recorded: exactly these, nothing of the caller's but what is passed on
+        calls, real_run, saved = [], subprocess.run, dict(os.environ)
+        subprocess.run = lambda argv, **kw: (calls.append((list(argv), kw["env"])), subprocess.CompletedProcess(argv, 0, b"", b""))[1]
+        os.environ.update(GIT_SSH_COMMAND="x", GIT_CONFIG_COUNT="1", GIT_DIR="/gd", GIT_COMMON_DIR="/gc", GIT_EXEC_PATH="/ep", GIT_PAGER="p",
+                          GIT_EXTERNAL_DIFF="e", GIT_ASKPASS="a", GIT_CONFIG_SYSTEM="/evil", HOME="/h", XDG_CONFIG_HOME="/x")
+        try:
+            git(["rev-parse", "HEAD"], tmp)
+        finally:
+            subprocess.run = real_run
+            os.environ.clear()
+            os.environ.update(saved)
+        want = {"PATH": saved["PATH"], "LC_ALL": "C", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_ALLOW_PROTOCOL": "z0-harness-none"}
+        (argv1, env1), = calls
+        assert env1 == dict(want, GIT_DIR="/gd", GIT_COMMON_DIR="/gc"), env1
+        assert argv1 == ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never", "rev-parse", "HEAD"], argv1
+
+        # ---- a partial clone: `merge-base --is-ancestor` of a MISSING commit lazy-fetches, and a fetch runs the repository's transport
+        # programs (core.sshCommand, remote.<name>.uploadpack, a remote helper). No call of ours may reach a transport.
+        src, part = tmp + "/psrc.git", tmp + "/part"
+        g(tmp, "clone", "-q", "--bare", repo, src)
+        g(src, "config", "uploadpack.allowFilter", "true")
+        g(src, "config", "uploadpack.allowAnySHA1InWant", "true")
+        g(tmp, "clone", "-q", "--filter=blob:none", "file://" + src, part)
+        missing = g(src, "commit-tree", "main^{tree}", "-m", "never fetched")  # exists in the source only
+        os.makedirs(tmp + "/pbin")
+        for n in ("pssh", "pup", "git-remote-z0mark"):
+            put("%s/%s" % (tmp + "/pbin", n), "#!/bin/sh\ntouch %s/%s\nexit 1\n" % (marks, n))
+            os.chmod("%s/%s" % (tmp + "/pbin", n), 0o755)
+        g(part, "config", "core.sshCommand", tmp + "/pbin/pssh")
+        g(part, "config", "remote.origin.uploadpack", tmp + "/pbin/pup")
+        g(part, "remote", "add", "lazy", "ssh://example.invalid/x.git")  # a second promisor remote, over ssh
+        g(part, "config", "remote.lazy.promisor", "true")
+        g(part, "remote", "add", "helper", "z0mark::x")
+        g(part, "config", "remote.helper.promisor", "true")
+        for proto in ("ssh", "file", "z0mark"):  # the repository allows the transports itself: protocol.allow=never would lose to these
+            g(part, "config", "protocol.%s.allow" % proto, "always")
+        put(part + "/.git/refs/heads/story/9", missing + "\n")  # a story branch whose tip this clone does not have
+        put(part + "/_z0-docs/stories/9/findings.md", "#1 high, x:1, open\n")
+        penv = dict(env, PATH=tmp + "/pbin:" + env.get("PATH", ""))
+        clear()
+        run(["git", "merge-base", "--is-ancestor", missing, S], part, "", penv, timeout=30)  # control: plain git DOES run them
+        assert {"pssh", "pup", "git-remote-z0mark"} & set(fired()), "fixture too weak: a plain lazy fetch ran nothing: %s" % fired()
+        clear()
+        refused(call([ln("refs/heads/q", "refs/heads/q")], part, penv), "cannot compare")  # fail closed, and no program ran
+        assert fired() == [], "the hook reached a transport of the repository: %s" % fired()
+        refused(call([ln("refs/heads/story/9", "refs/heads/story/9")], part, penv), "cannot compare")
+        assert fired() == [], "the hook reached a transport of the repository: %s" % fired()
+        # copies of the hook with one guard layer taken away each (the first occurrence of a string is the one in git(), not in this test)
+        text = open(me).read()
+        for label, subs in (("an OLD git (it ignores GIT_NO_LAZY_FETCH)", (('"GIT_NO_LAZY_FETCH": "1"', '"GIT_UNKNOWN_TO_OLD_GIT": "1"'),)),
+                            ("GIT_NO_LAZY_FETCH alone", (('"GIT_ALLOW_PROTOCOL": "z0-harness-none"', '"GIT_X": "1"'), ('"protocol.allow=never"', '"protocol.allow=always"')))):
+            variant = text
+            for a, b in subs:
+                assert a in variant
+                variant = variant.replace(a, b, 1)
+            assert variant != text
+            with open(tmp + "/pre-push-variant", "w") as fh:
+                fh.write(variant)
+            r = run([sys.executable, tmp + "/pre-push-variant", "origin", "url"], part, ln("refs/heads/q", "refs/heads/q") + "\n", penv, timeout=30)
+            refused(r, "cannot compare")
+            assert fired() == [], "with %s the hook reached a transport of the repository: %s" % (label, fired())
+    print("pre-push ok")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    elif sys.argv[1:] == ["--layout"]:
+        sys.exit(layout())
+    else:
+        sys.exit(main())

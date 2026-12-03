@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "Both laws are stated with satisfiable hypotheses and the example shows the exact case and the clipped case. The control shows plain addition has no bound.",
+  "split": "heldout",
+  "difficulty": 1
+}

@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "The law covers every operation sequence by induction. The control (a decrement) breaks the property, so it is not trivial, and the example runs real increments.",
+  "split": "dev",
+  "difficulty": 1
+}

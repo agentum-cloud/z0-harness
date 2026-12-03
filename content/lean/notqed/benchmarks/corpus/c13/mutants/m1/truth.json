@@ -1,0 +1,10 @@
+{
+  "defective": true,
+  "pattern": "new",
+  "pattern_name": "vacuity",
+  "location": "addCap_exact",
+  "explanation": "The added hypotheses `cap < b` and `a + b ≤ cap` cannot hold together. The exactness law is true because nothing satisfies it, and it no longer says the sum is returned when it fits.",
+  "split": "heldout",
+  "difficulty": 2,
+  "parent": "c13"
+}

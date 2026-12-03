@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 14,
+  "location": "generated_cases_agree",
+  "explanation": "The generator fixes actor = owner = 0, so every case is one where the owner rule holds. An implementation that ignores the actor (`implAllows`) passes all cases. No generated case fails if the actor check is dropped.",
+  "split": "dev",
+  "difficulty": 2
+}

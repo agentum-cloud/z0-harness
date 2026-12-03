@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 4,
+  "location": "control_overdrawn_violates",
+  "explanation": "The control builds an overdrawn state by hand. It is not reached by any step, and no variant of `withdraw` without the check is given, so it does not show that the check in `withdraw` is what keeps the balance non-negative.",
+  "split": "dev",
+  "difficulty": 1
+}

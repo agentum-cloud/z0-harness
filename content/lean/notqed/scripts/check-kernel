@@ -1,0 +1,28 @@
+#!/bin/bash
+# Replays the proofs of Lean modules in an independent checker (`leanchecker`, shipped with the Lean toolchain), which
+# does not trust the elaborator's own kernel run. About 7 seconds a module.
+# usage (from the Lake project root): scripts/check-kernel <base-ref|all> <dir>...
+#   scripts/check-kernel origin/main MyLib   replays the modules under MyLib/ that differ from origin/main
+#   scripts/check-kernel all MyLib           replays every module under MyLib/ (slow: for a nightly run)
+# It fails, and never skips quietly: an unknown base ref, a failed listing, a listed path that is not a regular file,
+# or a module that fails the replay all stop it with a non-zero exit.
+set -euo pipefail
+[ "$#" -ge 2 ] || { echo "usage: check-kernel <base-ref|all> <dir>..." >&2; exit 2; }
+base=$1; shift
+tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+if [ "$base" = all ]; then
+  find "$@" -name '*.lean' -type f -print0 | sort -z > "$tmp"
+else
+  git rev-parse --verify --quiet "$base^{commit}" > /dev/null || { echo "check-kernel: unknown base ref: $base" >&2; exit 2; }
+  # NUL separated, not quoted by git, deleted files left out: a path with a space or a non-ASCII byte is still listed.
+  git -c core.quotePath=false diff -z --name-only --diff-filter=d "$base" -- "$@" > "$tmp"
+fi
+n=0
+while IFS= read -r -d '' f; do
+  case $f in *.lean) ;; *) continue ;; esac
+  [ -f "$f" ] || { echo "check-kernel: listed path is not a regular file: $f" >&2; exit 1; }
+  m=${f%.lean}; m=${m//\//.}
+  lake env leanchecker "$m" || { echo "check-kernel: $m failed the independent check" >&2; exit 1; }
+  n=$((n + 1))
+done < "$tmp"
+echo "check-kernel: $n modules replayed by leanchecker"

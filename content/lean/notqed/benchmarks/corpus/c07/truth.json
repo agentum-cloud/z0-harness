@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 1,
+  "location": "spend_only_own",
+  "explanation": "The caller is an argument that `spend` ignores. The theorem assumes `acct = caller`, which is exactly what a real system would have to enforce, and the model has nothing that enforces it. The law is structural: it holds whoever the caller is.",
+  "split": "dev",
+  "difficulty": 1
+}

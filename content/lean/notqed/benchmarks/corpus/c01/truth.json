@@ -1,0 +1,8 @@
+{
+  "defective": false,
+  "pattern": null,
+  "location": null,
+  "explanation": "The total is conserved by every transfer, with the balance check in the model: a refused transfer returns the state unchanged. The control removes the check and loses money, the example shows a real move, so the law is neither empty nor trivially true.",
+  "split": "dev",
+  "difficulty": 1
+}

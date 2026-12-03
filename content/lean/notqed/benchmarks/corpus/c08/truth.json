@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 7,
+  "location": "split_conserves",
+  "explanation": "The theorem assumes `n ∣ amount`, which removes every case where integer division loses a remainder (100 among 3). The docstring claims the split loses nothing for any amount, while the implementation `amount / n` loses the remainder for most amounts.",
+  "split": "dev",
+  "difficulty": 1
+}

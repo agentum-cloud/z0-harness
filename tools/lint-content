@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""lint-content <content-dir> | --test
+
+Product-repo tool (never installed). Checks the words the installer lays down (docs, templates, agents, skills) before they ship:
+  front     every agents/*.md and skills/*/SKILL.md starts with a `---` block holding `name` and `description`; name = file or folder name
+  words     words per file under the cap of CAPS below
+  forbidden no private word of the word list: a file named by the env variable Z0_PRIVATE_WORDS (one word or regex per line, case-insensitive, `#` comments); unset: this rule
+            prints `skipped (no word list)` and passes; set but unreadable, empty or holding a bad regex: FAILS. The words are kept outside this repository.
+  z0        no `z0` token except the product name `z0-harness` and the names of the kit (Z0_OK: z0-docs (the folder `_z0-docs`), z0-implementer, z0-reviewer, z0-process, z0-review, z0-round-table, and z0-harness-none, the unusable pycache prefix of the re-exec lines)
+  verdict   a verdict list (PASS | FIX | BLOCK) holds exactly those three; FAIL, APPROVE, MERGE, LGTM are not verdict words; prose lists of them are fine
+  missing   a required file or the content dir is absent: error, exit 1
+  folder    no `harness/` folder path (the process folder is `_z0-docs/`, see the story 20 rename), by the pattern DOCS_OLD below
+  invisible no raw control, invisible or bidi character (C0 but tab and newline, DEL, C1, U+061C, U+200B-U+200F, U+2028-U+202E, U+2060-U+2064, U+2066-U+2069, U+FEFF)
+  python    every Python file of hooks/, bin/, git/, profiles/*/bin/ (a `.py`, a python shebang, or `#!/bin/sh` plus the re-exec line on the shared venv) carries, as real
+            comments (not text inside a docstring) within its first 8 lines, `# ruff: noqa`, `# ruff: noqa: PGH004, RUF105`, `# fmt: off` and one comment of its own;
+            no docstring or comment names Python 3.8 to 3.11 (the floor is 3.12); a file of bin/, git/ or profiles/ never starts with a python shebang (it starts on the
+            venv's python: the sh re-exec line), and neither does a hook (not executable)
+  template  brief.md line 1 `# Story <id>` and a `base:` line; HANDOFF.md line 1 `# Handoff`; verdict.md line 1 one of PASS FIX BLOCK
+Exit 0 and `lint-content ok` when clean; else one line per violation `<file>: <rule>: <detail>` and exit 1. Python 3.12+, stdlib only.
+"""
+import io
+import os
+import re
+import stat
+import sys
+import tempfile
+import tokenize
+
+CAPS = (("docs/process.md", 1400), ("templates/", 250), ("agents/", 450), ("skills/", 350))
+REQUIRED = ("docs/process.md", "templates/brief.md", "templates/HANDOFF.md", "templates/verdict.md", "agents/z0-implementer.md",
+            "agents/z0-reviewer.md", "skills/z0-process/SKILL.md", "skills/z0-review/SKILL.md", "skills/z0-round-table/SKILL.md")
+
+def load_words(path):
+    """The compiled private-word regex of the file at path (one word or regex per line, `#` comments, blank lines ignored). ValueError when the list cannot be trusted: unreadable,
+    over 1 MB, empty, a byte outside printable ASCII (a CR and a leading UTF-8 BOM are removed first), a bad regex, a pattern that matches the empty string, a backreference."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read((1 << 20) + 1)
+    except OSError as e:
+        raise ValueError("cannot read the word list: %s" % clean(e))
+    if len(raw) > 1 << 20:
+        raise ValueError("the word list is over 1 MB")
+    raw = raw.replace(b"\r", b"")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    if any(not (0x20 <= c <= 0x7e or c in (9, 10)) for c in raw):
+        raise ValueError("the word list holds a byte that is not printable ASCII (a BOM inside, a look-alike or zero-width character): refused")
+    words = [x.strip() for x in raw.decode("ascii").split("\n") if x.strip() and not x.lstrip().startswith("#")]
+    if not words:
+        raise ValueError("the word list is empty")
+    for w in words:
+        if re.search(r"\\[1-9]|\(\?P=|\\g<", w):
+            raise ValueError("the word list holds a backreference: refused")
+        try:
+            if re.compile(w).search(""):
+                raise ValueError("the word list holds a pattern that matches the empty string: refused")
+        except re.error as e:
+            raise ValueError("a bad regex in the word list: %s" % clean(e))
+    try:
+        return re.compile("|".join("(?:%s)" % w for w in words), re.I)
+    except re.error as e:
+        raise ValueError("a bad regex in the word list: %s" % clean(e))
+
+Z0 = re.compile(r"(?<![A-Za-z0-9])z0[A-Za-z0-9_-]*", re.I)
+Z0_OK = {"z0-harness", "z0-harness-none", "z0-docs", "z0-implementer", "z0-reviewer", "z0-process", "z0-review", "z0-round-table"}  # exact, case-sensitive
+OK_WORDS = {"PASS", "FIX", "BLOCK"}
+WORDS = "PASS|FIX|BLOCK|FAIL|REJECT|APPROVED?|MERGE|LGTM"  # upper case only: prose "fix" or "merge" is never looked at
+SEP = r"[\s`]*(?:\||/|,|\bor\b|\band\b)[\s`]*"
+VCHAIN = re.compile(r"\b(?:%s)\b(?:%s\b(?:%s)\b)+" % (WORDS, SEP, WORDS))
+VWORD = re.compile(r"\b(?:%s)\b" % WORDS)
+VBAD = re.compile(r"\b(?:APPROVED?|LGTM|MERGE)\b")  # upper case only: prose "approve" or "merge" (the owner's word) is fine
+DOCS_OLD = re.compile(r"(?<![-A-Za-z0-9_.])harness/")  # the process folder was `harness/`, now `_z0-docs/`; `.z0-harness/` and `z0-harness/` stay fine
+# raw invisible, bidi and control characters in a shipped file (an editor flags them as possible obfuscated code): write them as escapes (\\u202e); C0 other than tab and newline
+RAW = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
+RUFF_LINES = ("# ruff: noqa", "# ruff: noqa: PGH004, RUF105", "# fmt: off")
+REEXEC = 'exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@"'  # the isolation flags of the one re-exec line (a script run without -I would read PYTHON* variables)
+HEAD_LINES = 8  # the shebang, the comment of the file, the three lines above, and the sh re-exec line of a script
+OLD_PY = re.compile(r"\bpython ?3\.(?:8|9|10|11)\b|\b3\.(?:8|9|10|11)\+", re.I)
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+MAX_BYTES = 1 << 20
+
+
+def clean(s):
+    return CTRL.sub("?", str(s))
+
+
+def cap_of(rel):
+    for prefix, cap in CAPS:
+        if rel == prefix or (prefix.endswith("/") and rel.startswith(prefix)):
+            return cap
+    return None
+
+
+def front_matter(text):
+    """(dict, duplicate keys) of a leading `---` block, or (None, []). A value may be quoted; the whole rest of the line is the value."""
+    lines = text.split("\n")
+    if not lines or lines[0].rstrip() != "---":
+        return None, []
+    for i in range(1, len(lines)):
+        if lines[i].rstrip() == "---":
+            fm, dup = {}, []
+            for ln in lines[1:i]:
+                m = re.match(r"([A-Za-z_-]+):\s*(.*)$", ln)
+                if m:
+                    v = m.group(2).strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1].strip()
+                    if m.group(1) in fm:
+                        dup.append(m.group(1))
+                    fm[m.group(1)] = v
+            return fm, dup
+    return None, []
+
+
+def check_text(rel, text, words=None):
+    """The violations of one file, as (rule, detail)."""
+    out = []
+    cap = cap_of(rel)
+    n = len(text.split())
+    if cap is not None and n > cap:
+        out.append(("words", "%d words, cap %d" % (n, cap)))
+    m = words.search(text) if words else None
+    if m:
+        out.append(("forbidden", clean(m.group(0))))
+    for m in Z0.finditer(text):
+        if m.group(0) not in Z0_OK:
+            out.append(("z0", clean(m.group(0))))
+            break
+    for m in VCHAIN.finditer(text):
+        found = set(VWORD.findall(m.group(0)))
+        if found - OK_WORDS or ("|" in m.group(0) and found != OK_WORDS):
+            out.append(("verdict", "verdict words are exactly PASS | FIX | BLOCK, found: " + clean(m.group(0))))
+            break
+    m = VBAD.search(text)
+    if m:
+        out.append(("verdict", clean(m.group(0)) + " is not a verdict word"))
+    m = RAW.search(text)
+    if m:
+        out.append(("invisible", "raw character U+%04X: write it as an escape" % ord(m.group(0))))
+    m = DOCS_OLD.search(text)
+    if m:
+        out.append(("folder", "the process folder is _z0-docs/, not harness/"))
+    parts = rel.split("/")
+    if parts[0] == "agents" and len(parts) == 2 and rel.endswith(".md") or parts[0] == "skills" and len(parts) == 3 and parts[2] == "SKILL.md":
+        want = parts[1][:-3] if parts[0] == "agents" else parts[1]
+        fm, dup = front_matter(text)
+        if dup:
+            out.append(("front", "duplicate key " + clean(dup[0])))
+        if fm is None:
+            out.append(("front", "no front matter block"))
+        else:
+            if not fm.get("description"):
+                out.append(("front", "no description"))
+            if fm.get("name") != want:
+                out.append(("front", "name %r, expected %r" % (clean(fm.get("name")), want)))
+    # the findings parser counts EVERY line starting `#<digits>` as a finding: only the verdict template may have one, and the
+    # lines after it must be indented
+    if rel != "templates/verdict.md" and re.search(r"^#\d", text, re.M):
+        out.append(("finding", "a line starting #<digits> counts as a finding: indent it"))
+    if rel == "templates/verdict.md":
+        in_finding = False
+        for ln in text.split("\n"):
+            if re.match(r"#\d", ln):
+                in_finding = True
+            elif in_finding and (ln == "" or ln.startswith("#")):
+                in_finding = False
+            elif in_finding and not ln.startswith("  "):
+                out.append(("finding", "a finding line must be indented by two spaces: " + clean(ln[:40])))
+                break
+    first = text.split("\n", 1)[0].strip()
+    if rel == "templates/brief.md":
+        if not re.match(r"# Story \S", first):
+            out.append(("template", "line 1 must start `# Story <id>`"))
+        if not re.search(r"^base: \S", text, re.M):
+            out.append(("template", "no `base: <sha>` line"))
+    elif rel == "templates/HANDOFF.md" and not first.startswith("# Handoff"):
+        out.append(("template", "line 1 must start `# Handoff`"))
+    elif rel == "templates/verdict.md" and first not in ("PASS", "FIX", "BLOCK"):
+        out.append(("template", "line 1 must be exactly one of PASS FIX BLOCK"))
+    return out
+
+
+def check_py(text, hook=False):
+    """The `python` rule for the text of one Python file: (rule, detail) pairs. The header lines are found as own-line COMMENT tokens (tokenize), so text
+    inside a docstring never counts."""
+    comments = []
+    try:
+        for t in tokenize.generate_tokens(io.StringIO(text).readline):
+            if t.start[0] > HEAD_LINES:
+                break
+            if t.type == tokenize.COMMENT and t.line.strip() == t.string:
+                comments.append(t.string)
+    except (tokenize.TokenError, SyntaxError):
+        pass  # the comments read before the error count; the rest of the file is not looked at
+    out = [("python", "missing the comment `%s` among the first %d lines" % (m, HEAD_LINES)) for m in RUFF_LINES if m not in comments]
+    if not [c for c in comments if not c.startswith("#!") and c not in RUFF_LINES]:
+        out.append(("python", "missing the comment line of the file among the first %d lines" % HEAD_LINES))
+    first = text.split("\n", 1)[0]
+    if re.match(r"#!.*python", first):
+        out.append(("python", "starts with a python shebang: a script starts on the venv's python (sh re-exec line), a hook has no shebang" if not hook else "a hook has no shebang (it is not executable)"))
+    if first.startswith("#!/bin/sh") and REEXEC not in text:
+        out.append(("python", "the re-exec line must start the shared venv with `%s`" % REEXEC))
+    m = OLD_PY.search(text)
+    return out + ([("python", "names an old Python (`%s`): the floor is 3.12" % m.group(0))] if m else [])
+
+
+def is_py(name, text):
+    """A Python file: `.py`, a python shebang, or `#!/bin/sh` with the venv re-exec line."""
+    head = text.split("\n")[:HEAD_LINES]
+    return name.endswith(".py") or bool(re.match(r"#!.*python", head[0])) or (head[0].startswith("#!/bin/sh") and "venv-3.12/bin/python" in text)
+
+
+def lint(root, required=REQUIRED, words=None):
+    """All violations under root as (file, rule, detail). A missing root or a missing required file is a violation."""
+    if not os.path.isdir(root):
+        return [(clean(root), "dir", "not a directory")]
+    bad = []
+    for rel in required:
+        if not os.path.lexists(os.path.join(root, rel)):
+            bad.append((rel, "missing", "required file absent"))
+    for d in ("docs", "templates", "agents", "skills", "profiles"):
+        for dp, dn, fn in os.walk(os.path.join(root, d)):
+            dn.sort()
+            for sub in dn:  # os.walk never enters a symlinked folder: report it, never skip it silently
+                if os.path.islink(os.path.join(dp, sub)):
+                    bad.append((os.path.relpath(os.path.join(dp, sub), root).replace(os.sep, "/"), "file", "not a regular file"))
+            for f in sorted(fn):
+                path = os.path.join(dp, f)
+                rel = os.path.relpath(path, root).replace(os.sep, "/")
+                try:
+                    st = os.lstat(path)
+                    if not stat.S_ISREG(st.st_mode):  # never open a FIFO, device or symlink
+                        bad.append((rel, "file", "not a regular file"))
+                        continue
+                    if st.st_size > MAX_BYTES:
+                        bad.append((rel, "size", "over 1 MB"))
+                        continue
+                    with open(path, "rb") as fh:
+                        text = fh.read().decode("utf-8", "replace")
+                except OSError as e:
+                    bad.append((rel, "file", clean(e)))
+                    continue
+                bad.extend((rel, r, dtl) for r, dtl in check_text(rel, text, words))
+    for d in ("hooks", "bin", "git", "profiles"):  # the Python files: by extension or by a python shebang, regular files only
+        for dp, dn, fn in os.walk(os.path.join(root, d)):
+            dn.sort()
+            for f in sorted(fn):
+                path = os.path.join(dp, f)
+                rel = os.path.relpath(path, root).replace(os.sep, "/")
+                try:
+                    st = os.lstat(path)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_BYTES:
+                        if d != "profiles":  # profiles are reported by the loop above
+                            bad.append((rel, "file", "not a regular file or over 1 MB"))
+                        continue
+                    with open(path, "rb") as fh:
+                        text = fh.read().decode("utf-8", "replace")
+                except OSError as e:
+                    bad.append((rel, "file", clean(e)))
+                    continue
+                if is_py(f, text):
+                    bad.extend((rel, r, dtl) for r, dtl in check_py(text, d == "hooks"))
+    return bad
+
+
+def self_test():
+    import shutil
+    import subprocess
+    good = {
+        "docs/process.md": "# The process\nVerdict: PASS | FIX | BLOCK. On FIX or BLOCK, the lead asks. PASS, FIX and BLOCK. See z0-harness.\n",
+        "templates/brief.md": "# Story <id>: t\n\nbase: <sha>\n",
+        "templates/HANDOFF.md": "# Handoff story <id>\n",
+        "templates/verdict.md": "FIX\n# Verdict\nPASS, FIX or BLOCK; `PASS`, `FIX` or `BLOCK`.\n",
+        "agents/harness-a.md": "---\nname: harness-a\ndescription: does a\n---\nbody\n",
+        "skills/harness-s/SKILL.md": "---\nname: harness-s\ndescription: when s\n---\nbody\n",
+    }
+    req = tuple(good)
+    parent = tempfile.mkdtemp()  # the only temp dir: removed below, also when a test fails
+    count = [0]
+
+    def tree(over=None):
+        count[0] += 1
+        d = os.path.join(parent, "t%d" % count[0])
+        for rel, text in dict(good, **(over or {})).items():
+            os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+            with open(os.path.join(d, rel), "w") as f:
+                f.write(text)
+        return d
+
+    wfile = os.path.join(parent, "words.txt")  # made-up words, never real ones
+    with open(wfile, "w") as f:
+        f.write("# a comment\n\n  zorblax  \nquuxnet[0-9]+\n# comment-word\n")
+    dummy = load_words(wfile)
+
+    def rules(over):
+        return {(rel, r) for rel, r, _ in lint(tree(over), req, dummy)}
+
+    try:
+        assert lint(tree(), req) == [], lint(tree(), req)
+        A, S = "agents/harness-a.md", "skills/harness-s/SKILL.md"
+        fm = "---\nname: harness-a\ndescription: d\n---\n"
+        P = "docs/process.md"
+        cases = [
+            ((A, "no front\n"), (A, "front")),
+            ((A, "---\nname: harness-a\n---\nx\n"), (A, "front")),  # no description
+            ((A, "---\nname: harness-a\ndescription:\n---\nx\n"), (A, "front")),  # empty description
+            ((A, "---\nname: other\ndescription: d\n---\nx\n"), (A, "front")),  # name differs from the file
+            ((A, "---\nname: harness-a x\ndescription: d\n---\nx\n"), (A, "front")),  # the value is the whole line
+            ((A, "---\nname: evil\nname: harness-a\ndescription: d\n---\nx\n"), (A, "front")),  # duplicate key
+            ((S, "---\nname: harness-x\ndescription: d\n---\nx\n"), (S, "front")),  # name differs from the folder
+            ((A, "---\nname: harness-a\ndescription: d\nx\n"), (A, "front")),  # block never closed
+            ((A, fm + "w " * 451), (A, "words")),
+            ((P, "w " * 1401), (P, "words")),
+            (("templates/brief.md", "# Story 1\nbase: x\n" + "w " * 251), ("templates/brief.md", "words")),
+            ((S, fm.replace("harness-a", "harness-s") + "w " * 351), (S, "words")),
+            ((P, "z0 design"), (P, "z0")),
+            (("profiles/go/bin/tool", "x z0 design"), ("profiles/go/bin/tool", "z0")),  # profiles are scanned too
+            (("profiles/go/templates/t.tmpl", "x zorblax/y"), ("profiles/go/templates/t.tmpl", "forbidden")),  # a dummy word of the test list
+            ((P, "z0-other-name"), (P, "z0")),
+            ((P, "APPROVE it"), (P, "verdict")),
+            ((P, "PASS/FIX/APPROVE"), (P, "verdict")),  # `/` separates
+            ((P, "PASS/FIX/FAIL"), (P, "verdict")),
+            ((P, "PASS, FIX and FAIL"), (P, "verdict")),  # `and` separates
+            ((P, "PASS, FAIL"), (P, "verdict")),  # a comma alone separates
+            ((P, "Z0 design"), (P, "z0")),  # any case
+            ((P, "Z0-harness"), (P, "z0")),
+            ((A, "w\n" * 451), (A, "words")),  # newline-separated words are counted
+            ((A, "---\nname: harness-a\ndescription: d\n----\nx\n"), (A, "front")),  # `----` does not close the block
+            (("templates/brief.md", "# Storyboard\nbase: x\n"), ("templates/brief.md", "template")),
+            ((P, "MERGE"), (P, "verdict")),
+            ((P, "PASS | FAIL | BLOCK"), (P, "verdict")),
+            ((P, "PASS | FIX | MERGE"), (P, "verdict")),
+            ((P, "PASS, FIX or FAIL"), (P, "verdict")),  # prose list holding a foreign word
+            ((P, "PASS | FIX"), (P, "verdict")),  # a `|` list defines the vocabulary: all three
+            ((P, "`PASS`, `FIX` or `APPROVE`"), (P, "verdict")),
+            ((P, "PASS, FIX, BLOCK or LGTM"), (P, "verdict")),
+            (("templates/brief.md", "Story 1\nbase: x\n"), ("templates/brief.md", "template")),
+            (("templates/brief.md", "# Story 1\nno base\n"), ("templates/brief.md", "template")),
+            (("templates/brief.md", "# Story 1\ndatabase: x\n"), ("templates/brief.md", "template")),  # `base:` must start the line
+            (("templates/HANDOFF.md", "Handoff\n"), ("templates/HANDOFF.md", "template")),
+            (("templates/verdict.md", "PASS | FIX\n"), ("templates/verdict.md", "template")),
+            (("templates/verdict.md", "APPROVE\n"), ("templates/verdict.md", "template")),
+        ]
+        for (rel, text), want in cases:
+            got = rules({rel: text})
+            assert want in got, (rel, text[:40], want, got)
+        # the word list: each word and regex line, any case; comments and blank lines are not words; no list, no rule
+        for t in ("zorblax", "ZORBLAX", "quuxnet42", "QuuxNet7"):
+            assert (P, "forbidden") in rules({P: "x %s y" % t}), t
+        for t in ("comment-word", "a comment", "quuxnet", "zorbla"):
+            assert (P, "forbidden") not in rules({P: "x %s y" % t}), t
+        assert ("docs/process.md", "forbidden") not in {(a, b) for a, b, _ in lint(tree({P: "zorblax"}), req)}  # words=None: skipped
+        env = dict(os.environ)
+        env.pop("Z0_PRIVATE_WORDS", None)
+        run = lambda e: subprocess.run([sys.executable, __file__, tree({P: "zorblax"})], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        r = run(env)
+        assert b"skipped (no word list)" in r.stdout and b"forbidden" not in r.stdout and b"Z0_PRIVATE_WORDS" not in r.stdout, r.stdout  # (the tree lacks the real required files: rc is 1 anyway)
+        r = run(dict(env, Z0_PRIVATE_WORDS=wfile))
+        assert r.returncode == 1 and b"docs/process.md: forbidden: zorblax" in r.stdout, r.stdout
+        for name, body in (("empty", ""), ("comments", "# only\n\n"), ("badre", "ok\n(unclosed\n"), ("nonascii", "caf\u00e9\n"), ("zwsp", "zor\u200bblax\n"), ("bominside", "ok\n\ufeffzorblax\n"),
+                           ("emptymatch", "zorblax\nx*\n"), ("emptyalt", "zorblax\n|\n"), ("emptygroup", "zorblax\n()\n"), ("backref", "(a*)\\1x\n"), ("blanks", "  \n\t\n")):
+            bad = os.path.join(parent, name + ".txt")
+            with open(bad, "w", encoding="utf-8", newline="") as f:
+                f.write(body)
+            r = run(dict(env, Z0_PRIVATE_WORDS=bad))
+            assert r.returncode == 1 and b"lint-content ok" not in r.stdout and b"Z0_PRIVATE_WORDS" in r.stdout, (name, r.stdout)
+        # a BOM and CRLF must not disable the first word; they are removed
+        for name, body in (("bom", b"\xef\xbb\xbfzorblax\n"), ("crlf", b"zorblax\r\nquuxnet[0-9]+\r\n"), ("bomcrlf", b"\xef\xbb\xbf# c\r\nzorblax\r\n")):
+            okf = os.path.join(parent, name + ".txt")
+            with open(okf, "wb") as f:
+                f.write(body)
+            r = run(dict(env, Z0_PRIVATE_WORDS=okf))
+            assert r.returncode == 1 and b"docs/process.md: forbidden" in r.stdout, (name, r.stdout)
+        r = run(dict(env, Z0_PRIVATE_WORDS=os.path.join(parent, "nowhere.txt")))
+        assert r.returncode == 1 and b"lint-content ok" not in r.stdout and b"cannot read" in r.stdout, r.stdout
+        r = run(dict(env, Z0_PRIVATE_WORDS=""))  # set but empty: the path is empty, unreadable
+        assert r.returncode == 1 and b"lint-content ok" not in r.stdout, r.stdout
+        # allowed forms stay allowed: the product name, prose lists of verdict words, quoted front matter, lower-case merge/fix/fail
+        assert not rules({P: "z0-harness `PASS` first; the word merge, a fix round, tests fail, `z0-harness` install\n"})
+        assert not rules({P: "the owner must approve the design and say merge; Lgtm is not a verdict, nor is approve\n"})  # prose, lower case
+        assert not rules({P: "On FIX or BLOCK, the lead asks. `PASS`, `FIX` and `BLOCK`. `PASS` | `FIX` | `BLOCK`.\n"})
+        assert not rules({A: '---\nname: "harness-a"\ndescription: \'d\'\n---\n'})
+        # the old process folder: a bare `harness/` fails in any file; .z0-harness/, z0-harness/, _z0-docs/ and the word alone do not
+        for t in ("see harness/process.md", "(harness/x)", "`harness/`", "a\nharness/stories/9", "x harness/", "'harness/templates'"):
+            assert (P, "folder") in rules({P: t}) and ("templates/brief.md", "folder") in rules({"templates/brief.md": "# Story 1\nbase: x\n" + t}), t
+        for t in (".z0-harness/bin", "z0-harness/", "_z0-docs/stories", "my_harness/ a-harness/ 1harness/ Xharness/", "a harness for tests", "harness"):
+            assert (P, "folder") not in rules({P: t}), t
+        # raw invisible characters, built here from escapes so that this file stays plain: each one fails, ordinary text and visible non-ASCII do not
+        for cp in (0x202e, 0x200b, 0x200e, 0x2028, 0x2066, 0x2069, 0x2060, 0x061c, 0xfeff, 0x9b, 0x7f, 0x1b, 0x00, 0x0d, 0x08):
+            assert (P, "invisible") in rules({P: "a%sb\n" % chr(cp)}), hex(cp)
+            assert ("skills/z0-process/SKILL.md", "invisible") in rules({"skills/z0-process/SKILL.md": "a%sb\n" % chr(cp)}), hex(cp)
+        assert (P, "invisible") not in rules({P: "tab\there\nZo\u00eb \u65e5\u672c \u00a0 \u2013 \u200a \u2065\n"})  # tab, newline, visible non-ASCII, NBSP, a hair space
+        # finding lines: a column-0 `#<digits>` outside the verdict template, or an unindented continuation in it
+        assert (P, "finding") in rules({P: "text\n#1 HIGH quoted\n"})
+        assert not rules({P: "text\n  #1 HIGH quoted, indented\n## heading\n"})
+        V = "templates/verdict.md"
+        assert (V, "finding") in rules({V: "FIX\n#1 HIGH a\nquoted\n"})
+        assert (V, "finding") in rules({V: "FIX\n#1 HIGH a\n  ok\n#2 LOW b\nquoted\n"})
+        assert not rules({V: "FIX\n#1 HIGH a\n  quoted\n  #2 quoted\n#2 LOW b\n\n## Mutations\ntext\n"})
+        # caps are inclusive: exactly at the cap passes, one word over fails (the head counts: padded to the exact total)
+        def padded(head, n):
+            return head + " w" * (n - len(head.split()))
+        for rel, head, cap in ((A, fm, 450), (S, fm.replace("harness-a", "harness-s"), 350), (P, "# P\n", 1400), ("templates/brief.md", "# Story 1\nbase: x\n", 250)):
+            assert (rel, "words") not in rules({rel: padded(head, cap)}), (rel, cap)
+            assert (rel, "words") in rules({rel: padded(head, cap + 1)}), (rel, cap + 1)
+        # the z0 token starts at a word boundary: "az0" is not a z0 token; z0_x, z0.x, Z0 and z0-harness2 are
+        assert not rules({P: "abcz0 az0 1z0 z0-harness\n"})
+        assert not rules({P: "use z0-process then z0-review, z0-reviewer, z0-implementer and z0-round-table\n"})  # the names of the kit
+        for t in ("z0-processx", "z0-reviews", "z0-Review", "Z0-process", "z0-round-tables", "z0-implementers", "z0-"):
+            assert (P, "z0") in rules({P: "x %s y" % t}), t
+        assert (P, "z0") in rules({P: "z0-harness_x"})  # `_` continues the token, so this is not the product name
+        assert not rules({P: "the words pass | fix | block, or pass, fail\n"})  # lower case is prose, never a verdict list
+        for t in ("z0_x", "z0.x", "Z0", "z0-harness2"):
+            assert (P, "z0") in rules({P: "x %s y" % t}), t
+        # python rule: the header comments within the first 8 lines, no python shebang, no old floor named
+        C = "# the comment of the file\n"
+        R = "\n".join(RUFF_LINES) + "\n"
+        X = "''''true; p=\"$HOME/.local/share/z0-harness/venv-3.12/bin/python\"; " + REEXEC + " # '''\n"  # the sh re-exec line (a Python string statement)
+        S = "#!/bin/sh\n" + C + R + X  # a script
+        K = C + R  # a hook, or a library (no shebang)
+        for rel, H in (("hooks/h.py", K), ("bin/t", S), ("git/pre-push", S), ("profiles/go/bin/x.py", S), ("profiles/go/bin/y", S), ("bin/lib.py", K)):
+            assert not rules({rel: H + '"""ok. Python 3.12+."""\n'}), rel
+            assert (rel, "python") in rules({rel: H.replace("# ruff: noqa: PGH004, RUF105\n", "")}), rel  # RUF105 line missing
+            assert (rel, "python") in rules({rel: H.replace("# ruff: noqa: PGH004, RUF105", "# ruff: noqa: PGH004")}), rel  # the old line is not enough
+            assert (rel, "python") in rules({rel: H.replace("# fmt: off\n", "")}), rel
+            assert (rel, "python") in rules({rel: H.replace("# fmt: off\n", "x = 1  # fmt: off\n")}), rel  # a trailing comment is not the line
+            assert (rel, "python") in rules({rel: H.replace("# ruff: noqa\n", "x = 1\n", 1)}), rel
+            assert (rel, "python") in rules({rel: H.replace(C, "")}), rel  # no comment of its own
+            assert (rel, "python") in rules({rel: "x = 1\n" if rel.endswith(".py") else "#!/bin/sh\n" + X}), rel
+            top, rest = H.split("\n", 1)
+            assert (rel, "python") in rules({rel: top + "\n" + "\n" * 8 + rest}), rel  # the header after line 8
+            assert (rel, "python") in rules({rel: top + '\n"""\n' + R + '"""\n' + ("" if rel.endswith(".py") else X)}), rel  # the lines only inside a docstring
+            for old in ("Python 3.8+", "python3.9", "Python 3.10", "needs 3.11+", "PYTHON 3.8"):
+                assert (rel, "python") in rules({rel: H + '"""%s"""\n' % old}), (rel, old)
+        for rel in ("bin/t", "git/pre-push", "profiles/go/bin/y", "hooks/h.py"):  # a python shebang: the user's python
+            assert (rel, "python") in rules({rel: "#!/usr/bin/env python3\n" + K + '"""ok"""\n'}), rel
+        assert ("bin/t", "python") in rules({"bin/t": S.replace("#!/bin/sh", "#!/usr/bin/python3")})
+        for weaker in (REEXEC.replace(" -I", ""), REEXEC.replace(" -B", ""), REEXEC.replace(" -X pycache_prefix=/dev/null/z0-harness-none", "")):  # the flags are not optional
+            assert ("bin/t", "python") in rules({"bin/t": S.replace(REEXEC, weaker)}), weaker
+        assert not rules({"hooks/h.py": K + "Python 3.12, 3.13 and 3.120 are fine; version 3.8 alone is not named\n"})
+        assert not rules({"bin/notes.txt": "x = 1\n"})  # not a Python file: not looked at
+        # size cap: one byte over 1 MB is refused unread; exactly 1 MB is read (then fails only its own rules)
+        assert ("docs/big.md", "size") in rules({"docs/big.md": "a" * (MAX_BYTES + 1)})
+        assert ("docs/big.md", "size") not in rules({"docs/big.md": "a" * MAX_BYTES})
+        # missing root and missing required files are errors; the real list needs every shipped file
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert lint(os.path.join(parent, "nonexistent")) and main([os.path.join(parent, "nonexistent")]) == 1
+        assert {r for _, r, _ in lint(tree(), REQUIRED)} == {"missing"}
+        d = tree()
+        os.remove(os.path.join(d, "templates", "verdict.md"))
+        assert ("templates/verdict.md", "missing") in {(a, b) for a, b, _ in lint(d, req)}
+        # a symlink to a REGULAR file is reported too, not followed
+        d = tree()
+        open(os.path.join(parent, "real.md"), "w").write("fine\n")
+        os.symlink(os.path.join(parent, "real.md"), os.path.join(d, "docs", "link.md"))
+        assert ("docs/link.md", "file") in {(a, b) for a, b, _ in lint(d, req)}
+        # a symlinked folder is reported, not skipped (its content is never read)
+        d = tree()
+        os.makedirs(os.path.join(parent, "evil", ), exist_ok=True)
+        os.symlink(os.path.join(parent, "evil"), os.path.join(d, "skills", "harness-evil"))
+        assert ("skills/harness-evil", "file") in {(a, b) for a, b, _ in lint(d, req)}
+        # special files: a symlink to /dev/zero and a FIFO are reported, never read; run in a child with a timeout so a hang fails
+        d = tree()
+        os.symlink("/dev/zero", os.path.join(d, "docs", "zero.md"))
+        os.mkfifo(os.path.join(d, "docs", "pipe.md"))
+        try:
+            r = subprocess.run([sys.executable, os.path.abspath(__file__), d], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("lint-content hangs on a FIFO or a symlink to /dev/zero")
+        out = r.stdout.decode()
+        assert r.returncode == 1 and "docs/zero.md: file" in out and "docs/pipe.md: file" in out, out
+        assert "\x1b" not in clean("a\x1b[31mb") and "\x85" not in clean("a\x85b")
+    finally:
+        shutil.rmtree(parent, ignore_errors=True)
+    print("lint-content --test ok")
+
+
+def main(argv):
+    if argv == ["--test"]:
+        self_test()
+        return 0
+    if len(argv) != 1 or argv[0].startswith("-"):
+        print("usage: lint-content <content-dir> | --test", file=sys.stderr)
+        return 2
+    words = None
+    path = os.environ.get("Z0_PRIVATE_WORDS")
+    if path is None:
+        print("private words: skipped (no word list)")
+    else:
+        try:
+            words = load_words(path)
+        except ValueError as e:
+            print("lint-content: Z0_PRIVATE_WORDS: %s" % e)
+            return 1
+    bad = lint(argv[0], words=words)
+    for rel, r, dtl in bad:
+        print("%s: %s: %s" % (clean(rel), r, dtl))
+    print("lint-content ok" if not bad else "lint-content: %d violation(s)" % len(bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

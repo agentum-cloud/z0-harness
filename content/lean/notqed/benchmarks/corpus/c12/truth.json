@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 3,
+  "location": "replacement_preserves_results",
+  "explanation": "`SameInterface` fixes both fields of `Module`, so `new = old` follows and the only instance replaces a module with itself. Upgrading to a version whose body differs is not covered, which is what the docstring claims.",
+  "split": "dev",
+  "difficulty": 2
+}

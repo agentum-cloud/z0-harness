@@ -1,0 +1,9 @@
+{
+  "defective": true,
+  "pattern": 8,
+  "location": "transfer_conserves",
+  "explanation": "The floor check is dropped from the model and moved into the theorem as a hypothesis `n ≤ s.a`. The docstring still claims conservation for whatever amount is asked, but the model now accepts amounts over the balance and creates money for them.",
+  "split": "dev",
+  "difficulty": 2,
+  "parent": "c01"
+}

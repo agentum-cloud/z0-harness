@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 4,
+  "location": "check_matters",
+  "explanation": "The control `check_matters` states that the owner code is unchanged, which is true of the variant without the check and equally of the correct operation. It does not show that dropping the check opens the lock, so it controls nothing.",
+  "split": "dev",
+  "difficulty": 1
+}

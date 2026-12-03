@@ -1,0 +1,9 @@
+{
+  "defective": true,
+  "pattern": 7,
+  "location": "split_sums",
+  "explanation": "The remainder handling is removed and the theorem assumes `n ∣ amount`. For amounts that do not divide, the shares drop the remainder, while the docstring claims the sum is exact for any amount.",
+  "split": "dev",
+  "difficulty": 2,
+  "parent": "c21"
+}

@@ -1,0 +1,3 @@
+{"id":"t-r1-01","date":"2026-01-01","project":"toy","round":"1","verdict":"do-not-merge","pattern":1,"severity":"blocks-merge","claim":"A toy law has no actor.","outcome":"fixed","found_by":"reviewer"}
+{"id":"t-r1-02","date":"2026-01-01","project":"toy","round":"1","verdict":"do-not-merge","pattern":"new","pattern_name":"vacuity","severity":"record","claim":"A toy lemma has no instance.","outcome":"accepted-as-limit","found_by":"tool"}
+{"id":"t-r2-01","date":"2026-01-02","project":"toy","round":"2","verdict":"merge","pattern":4,"severity":"fix-before-use","claim":"A toy control is also true for the correct case.","outcome":"fixed","found_by":"author"}

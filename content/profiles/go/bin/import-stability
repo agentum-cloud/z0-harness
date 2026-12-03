@@ -1,0 +1,91 @@
+#!/bin/sh
+# Fail-open hooks catch every error on purpose and the code is tested by its own --test: style rules are off for this file.
+# ruff: noqa
+# ruff: noqa: PGH004, RUF105
+# fmt: off
+''''true; p="$HOME/.local/share/z0-harness/venv-3.12/bin/python"; case $p in /*) [ -x "$p" ] && exec "$p" -I -B -X pycache_prefix=/dev/null/z0-harness-none "$0" "$@";; esac; echo "z0-harness: the kit's Python is missing: run npx github:agentum-cloud/z0-harness update" >&2; exit 1 # '''
+"""import-stability [FILE | -] [--config _z0-docs/profile.json] [--top N] [--tests]: the instability of each node of a Go module.
+
+Reads `go list -json ./...`. For a node (a package folded to `grain` path segments): Ca = nodes that import it, Ce = nodes it imports,
+instability I = Ce / (Ca + Ce) (0 = everyone depends on it and it depends on nothing, 1 = it depends on others and nobody on it). A node
+that depends on a node LESS stable than itself by more than 0.1 (the stable-dependencies principle) is reported first, widest gap first;
+then the N most unstable nodes. Advisory: exit 0 whatever it finds, 2 on bad input. Python 3.12+, stdlib only. `--test` runs on a fixture module.
+"""
+import importlib.util
+import os
+import sys
+
+
+def _lib():
+    sys.dont_write_bytecode = True  # the library next to the tool leaves no .pyc in the project
+    try:
+        spec = importlib.util.spec_from_file_location("_golist", os.path.join(os.path.dirname(os.path.realpath(__file__)), "_golist.py"))
+        m = importlib.util.module_from_spec(spec)
+        sys.modules["_golist"] = m
+        spec.loader.exec_module(m)
+        return m
+    except Exception as e:
+        sys.stderr.write("%s: cannot load _golist.py: %s\n" % (os.path.basename(__file__), type(e).__name__))
+        sys.exit(2)
+
+
+G = _lib()
+
+GAP = 0.1
+
+
+def instability(g):
+    ca = g.fan_in()
+    return ca, {a: len(g.edges[a]) / float(ca[a] + len(g.edges[a]) or 1) for a in g.nodes}
+
+
+def render(g, cfg, top):
+    ca, inst = instability(g)
+    bad = sorted(((inst[b] - inst[a], a, b) for a in g.edges for b in g.edges[a] if inst[b] - inst[a] > GAP), key=lambda x: (-x[0], x[1], x[2]))
+    L = []
+    if bad:
+        L.append("UNSTABLE DEPENDENCIES (%d): a node depends on one less stable than itself (gap over %.1f)" % (len(bad), GAP))
+        for gap, a, b in bad[:top]:
+            L.append("  %s (I %.2f) -> %s (I %.2f), gap %.2f: %s" % (a, inst[a], b, inst[b], gap, g.short((a, b))))
+        if len(bad) > top:
+            L.append("  ... %d more" % (len(bad) - top))
+    L.append("import-stability: %d nodes, %d unstable dependencies; most unstable first (Ca = imported by, Ce = imports)" % (len(g.nodes), len(bad)))
+    L.append("  I     Ca  Ce  node")
+    for a in sorted(g.nodes, key=lambda n: (-inst[n], n))[:top]:
+        L.append("  %.2f %3d %3d  %s" % (inst[a], ca[a], len(g.edges[a]), a))
+    return L, 0
+
+
+def _test():
+    me = os.path.abspath(__file__)
+
+    def checks(rc, out, err):
+        ls = out.splitlines()
+        assert rc == 0 and err == "", (rc, err)
+        assert ls[0] == "UNSTABLE DEPENDENCIES (1): a node depends on one less stable than itself (gap over 0.1)", out
+        assert ls[1] == "  internal/util (I 0.25) -> internal/app (I 0.50), gap 0.25: internal/util/log imports internal/app/api", ls[1]
+        assert ls[2].startswith("import-stability: 7 nodes, 1 unstable dependencies;"), ls[2]
+        assert ls[4] == "  1.00   0   1  cmd/other" and ls[-1] == "  0.25   3   1  internal/util" and len(ls) == 11, out
+    G.tool_test("import-stability", me, [], checks)
+    import json
+    import re
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        f, cp = os.path.join(d, "l.json"), os.path.join(d, "p.json")
+        # two unstable dependencies with different gaps: the widest comes first; --top bounds both lists
+        pk = {"cmd/a": (["lib/hub", "lib/base"], 1), "cmd/b": (["lib/hub", "lib/base"], 1), "lib/base": (["lib/mid"], 1), "cmd/c": (["lib/hub"], 1), "lib/hub": (["lib/mid"], 1), "lib/mid": (["lib/x", "lib/y", "lib/z"], 1),
+              "lib/x": ([], 1), "lib/y": ([], 1), "lib/z": ([], 1), "lib/hub2": (["lib/mid"], 1)}
+        open(f, "w").write(G.fixture_text_of(pk))
+        json.dump(dict(G.FIXTURE_CONFIG, layers=[]), open(cp, "w"))
+        rc, out, err = G.run_tool(me, [f, "--config", cp])
+        gaps = [float(m) for m in re.findall(r"gap (\d\.\d\d):", out)]
+        assert len(gaps) >= 2 and gaps == sorted(gaps, reverse=True) and rc == 0, out
+        rc, out, err = G.run_tool(me, [f, "--config", cp, "--top", "1"])
+        assert len(re.findall(r"gap \d\.\d\d:", out)) == 1 and "  ... 1 more" in out and len(re.findall(r"^  \d\.\d\d ", out, re.M)) == 1, out
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        _test()
+    else:
+        sys.exit(G.main("import-stability", sys.argv[1:], render))

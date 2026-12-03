@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 15,
+  "location": "emit_id_fresh",
+  "explanation": "The docstring states the design rule that writes by different users touch no common row. The model gets fresh ids from the shared counter `nextId`, which every user's emit writes. The law is stated through the one mechanism the rule forbids, instead of abstractly as a source that never repeats an id.",
+  "split": "dev",
+  "difficulty": 3
+}

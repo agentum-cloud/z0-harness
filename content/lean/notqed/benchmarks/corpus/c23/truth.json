@@ -1,0 +1,8 @@
+{
+  "defective": true,
+  "pattern": 11,
+  "location": "compatible_upgrade",
+  "explanation": "The conclusion allows `new x = none`, so a version that refuses everything conforms to every version. The theorem is a safety statement (it gives no wrong answer) sold as compatibility (the caller still gets its answer). Liveness is not in the statement.",
+  "split": "dev",
+  "difficulty": 2
+}
